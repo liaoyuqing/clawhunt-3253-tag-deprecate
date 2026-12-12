@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
+from functools import wraps
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.context import RequestContext
@@ -38,6 +39,7 @@ ERROR_STATUS: dict[str, int] = {
     "replacement_is_self": 422,
     "replacement_not_active": 422,
     "replacement_required": 400,
+    "tag_locked": 503,
 }
 
 MESSAGES: dict[str, str] = {
@@ -46,6 +48,7 @@ MESSAGES: dict[str, str] = {
     "replacement_is_self": "替代标签不能是标签自身",
     "replacement_not_active": "替代标签必须处于启用状态",
     "replacement_required": "迁移引用时必须提供替代标签",
+    "tag_locked": "标签正被其他操作占用，请稍后重试",
 }
 
 
@@ -93,6 +96,46 @@ def _fail(status_code: int, code: str, message: str, **extra: Any) -> HTTPExcept
     detail: dict[str, Any] = {"code": code, "message": message}
     detail.update(extra)
     return HTTPException(status_code=status_code, detail=detail)
+
+
+LOCK_WAIT_MS = 3000
+LOCK_TIMEOUT_SQL = f"SET LOCAL lock_timeout = '{LOCK_WAIT_MS}ms'"
+
+
+def _set_lock_timeout(session: Session) -> None:
+    """仅 PostgreSQL 设置当前事务的锁等待上限；SQLite 离线路径直接跳过。"""
+
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(text(LOCK_TIMEOUT_SQL))
+
+
+def _is_lock_timeout(exc: OperationalError) -> bool:
+    """识别 PG lock_timeout（55P03）与驱动文本，其他 OperationalError 不吞。"""
+
+    pgcode = getattr(getattr(exc, "orig", None), "pgcode", None)
+    message = str(exc).lower()
+    return pgcode == "55P03" or "lock timeout" in message or "canceling statement" in message
+
+
+def _lock_timeout_guard(func: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """给停用 / 迁移入口统一加 3s 锁等待；超时快速失败为 503 tag_locked。"""
+
+    @wraps(func)
+    def wrapped(session: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            _set_lock_timeout(session)
+            return func(session, *args, **kwargs)
+        except OperationalError as exc:
+            if _is_lock_timeout(exc):
+                raise _fail(
+                    503,
+                    "tag_locked",
+                    MESSAGES["tag_locked"],
+                    retry_after_ms=1000,
+                ) from exc
+            raise
+
+    return wrapped
 
 
 def tag_view(tag: Tag) -> dict[str, Any]:
@@ -356,6 +399,7 @@ def _move_references(
     return {"moved": len(move_ids), "merged": len(merge_ids)}
 
 
+@_lock_timeout_guard
 def deprecate_tag(
     session: Session,
     ctx: RequestContext,
@@ -368,6 +412,9 @@ def deprecate_tag(
     ``parent_id -> taxonomy_tags.id`` 的插入检查会对父行取 FOR KEY SHARE，与父行的
     FOR UPDATE 冲突，因此并发插入子标签会被阻塞到本事务结束；「读子标签 -> 判 409 ->
     写停用标记」因此是原子的，不会出现刚判定无子标签、提交前又冒出 active 子标签。
+
+    可用性：锁等待上限 3s，超时快速失败（503 ``tag_locked``），避免长事务无限阻塞
+    同标签的并发读写；其他 ``OperationalError`` 仍按 500 抛出。
     """
 
     tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
@@ -443,13 +490,14 @@ def deprecate_tag(
     }
 
 
+@_lock_timeout_guard
 def migrate_references(
     session: Session,
     ctx: RequestContext,
     tag_id: uuid.UUID,
     replacement_id: uuid.UUID,
 ) -> dict[str, Any]:
-    """已停用标签的一键引用迁移。"""
+    """已停用标签的一键引用迁移；锁等待上限 3s，超时返回 503 ``tag_locked``。"""
 
     tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
     if tag.status != "deprecated":

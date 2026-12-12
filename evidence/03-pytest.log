@@ -5,5 +5,5 @@
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-38 passed, 14 deselected, 1 warning in 56.62s
+38 passed, 16 deselected, 1 warning in 54.98s
 EXIT_CODE=0

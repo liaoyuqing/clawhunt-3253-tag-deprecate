@@ -164,7 +164,7 @@ def branch_proceed() -> None:
     assert evaluate_replacement(replacement_status="active") is None
 
 
-@check("错误码映射：校验类 400/422 与冲突类 409 覆盖全部关键码")
+@check("错误码映射：校验类 400/422、冲突类 409、可用性 503 覆盖全部关键码")
 def error_mapping() -> None:
     expected = {
         "org_required": 400,
@@ -175,6 +175,7 @@ def error_mapping() -> None:
         "replacement_is_self": 422,
         "replacement_not_active": 422,
         "replacement_required": 400,
+        "tag_locked": 503,
     }
     for code, status in expected.items():
         assert ERROR_STATUS.get(code) == status, f"{code}: {ERROR_STATUS.get(code)} != {status}"

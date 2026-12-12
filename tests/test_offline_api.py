@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import DefaultClause
@@ -443,3 +444,55 @@ def test_active_children_409_body_and_resolution_offline(offline_client) -> None
     resolved = deprecate(client, parent["id"])
     assert resolved.status_code == 200, resolved.text
     assert resolved.json()["tag"]["status"] == "deprecated"
+
+
+class _LockProbeSession:
+    """只实现 _set_lock_timeout 需要的 get_bind / execute。"""
+
+    def __init__(self, dialect_name: str) -> None:
+        self.dialect_name = dialect_name
+        self.statements: list[str] = []
+
+    def get_bind(self):
+        return SimpleNamespace(dialect=SimpleNamespace(name=self.dialect_name))
+
+    def execute(self, statement) -> None:
+        self.statements.append(str(statement))
+
+
+def test_lock_timeout_sets_only_on_postgresql() -> None:
+    """SET LOCAL 只在 PG 方言执行；SQLite 离线路径不执行。"""
+
+    import app.service as service
+
+    postgres = _LockProbeSession("postgresql")
+    service._set_lock_timeout(postgres)  # type: ignore[arg-type]
+    assert postgres.statements == ["SET LOCAL lock_timeout = '3000ms'"]
+
+    sqlite = _LockProbeSession("sqlite")
+    service._set_lock_timeout(sqlite)  # type: ignore[arg-type]
+    assert sqlite.statements == []
+
+
+def test_lock_timeout_maps_to_503_tag_locked(offline_client, monkeypatch) -> None:
+    """API 层：锁等待超时 -> 503 tag_locked + retry_after_ms，不无限挂住。"""
+
+    client, _ = offline_client
+    tag = create_tag(client, "锁等待标签")
+
+    import app.service as service
+
+    def raise_lock_timeout(*args, **kwargs):
+        raise OperationalError(
+            "canceling statement due to lock timeout",
+            {},
+            Exception("lock timeout"),
+        )
+
+    monkeypatch.setattr(service, "get_tag", raise_lock_timeout)
+    response = deprecate(client, tag["id"])
+    assert response.status_code == 503, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "tag_locked"
+    assert detail["retry_after_ms"] == 1000
+    assert "稍后重试" in detail["message"]
