@@ -44,6 +44,8 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+`requirements.txt` 逐项 `==` 锁定；离线/覆盖率工具链（`pytest-cov`、`aiosqlite`）也随它安装，不需要额外依赖。
+
 Windows PowerShell 对照（另开一行执行）：`py -3 -m venv .venv; .\.venv\Scripts\Activate.ps1; pip install -r requirements.txt`。
 
 ## 配置
@@ -93,6 +95,8 @@ python -m pytest -q                   # 52 passed（38 PG + 14 offline）
 python -m pytest -q --cov=app --cov-report=term-missing   # TOTAL 94%
 python scripts/ac_report.py           # 7/7 checks passed，写 docs/checks/ac-states.log
 ```
+
+计数口径：`-m offline` 为 14 selected / 38 deselected，`-m pg` 为 38 selected / 14 deselected，全量为 52 passed（14+38）；deselected 是未选中，不是失败。
 
 Windows 对照：把 `. .venv/bin/activate` 换成 `.\.venv\Scripts\Activate.ps1`，环境变量换成 `$env:PGHOST='<db-host>'; $env:PGPORT='5432'; $env:PGUSER='postgres'; $env:PGPASSWORD='***'; $env:PGDATABASE='taxonomy_demo'`，其余命令相同。
 
