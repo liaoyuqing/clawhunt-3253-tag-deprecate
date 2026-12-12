@@ -34,7 +34,7 @@ ERROR_STATUS: dict[str, int] = {
     "unknown_tag": 422,
     "replacement_is_self": 422,
     "replacement_not_active": 422,
-    "replacement_required": 422,
+    "replacement_required": 400,
 }
 
 MESSAGES: dict[str, str] = {
@@ -296,7 +296,9 @@ def _move_references(
     ).all()
     if not rows:
         return {"moved": 0, "merged": 0}
-    existing = {
+    # 判重只按自然键 (object_type, object_id)；引用行 id 仅用于 UPDATE ... WHERE id IN，
+    # 不能参与判重，否则同一对象在两条不同代理 id 的记录下会被误判为不同引用。
+    existing_natural_keys = {
         (row[0], row[1])
         for row in session.execute(
             select(TagReference.object_type, TagReference.object_id).where(
@@ -309,7 +311,7 @@ def _move_references(
     move_ids: list[uuid.UUID] = []
     merge_ids: list[uuid.UUID] = []
     for reference_id, object_type, object_id in rows:
-        if (object_type, object_id) in existing:
+        if (object_type, object_id) in existing_natural_keys:
             merge_ids.append(reference_id)
         else:
             move_ids.append(reference_id)
@@ -335,7 +337,7 @@ def deprecate_tag(
     tag_id: uuid.UUID,
     payload: DeprecateRequest,
 ) -> dict[str, Any]:
-    """停用标签：先查子标签阻断项，再落停用标记，可选迁移引用。
+    """停用标签：先查子标签阻断项，再落停用标记，默认一并迁移引用。
 
     并发正确性：本函数在单个事务里先对标签行与直接子标签行都取 FOR UPDATE。外键
     ``parent_id -> taxonomy_tags.id`` 的插入检查会对父行取 FOR KEY SHARE，与父行的
@@ -346,12 +348,19 @@ def deprecate_tag(
     tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
     children = _children(session, ctx.org_id, tag_id, for_update=True)
     active_children = [child for child in children if child.status == "active"]
+    # migrate_references 默认 true；没有替代标签时默认不迁移，只有显式要求迁移
+    # 却没有 replacement_id 时才按 replacement_required 拒绝。
+    explicit_migrate = "migrate_references" in payload.model_fields_set
+    migrate_requested = bool(
+        payload.migrate_references
+        and (payload.replacement_id is not None or explicit_migrate)
+    )
     code = evaluate_deprecation(
         tag_status=tag.status,
         has_active_children=bool(active_children),
         replacement_id=payload.replacement_id,
         tag_id=tag.id,
-        migrate_references=payload.migrate_references,
+        migrate_references=migrate_requested,
     )
     if code == "tag_already_deprecated":
         raise _fail(
@@ -390,13 +399,14 @@ def deprecate_tag(
     tag.deprecation_reason = payload.reason
     tag.replacement_id = payload.replacement_id
     tag.updated_at = now
+    should_migrate = bool(payload.migrate_references and replacement is not None)
     migration: dict[str, Any] = {
-        "requested": bool(payload.migrate_references),
+        "requested": should_migrate,
         "replacement_id": str(payload.replacement_id) if payload.replacement_id else None,
         "moved": 0,
         "merged": 0,
     }
-    if payload.migrate_references and replacement is not None:
+    if should_migrate:
         migration.update(_move_references(session, ctx.org_id, tag.id, replacement.id))
     session.commit()
     session.refresh(tag)

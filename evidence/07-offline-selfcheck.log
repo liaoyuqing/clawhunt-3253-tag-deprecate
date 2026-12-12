@@ -9,7 +9,7 @@
 [ 9/16] PASS  状态机：替代标签自指 -> 422 replacement_is_self
 [10/16] PASS  状态机：替代标签非 active -> 422 replacement_not_active
 [11/16] PASS  状态机：条件齐备 -> 继续（None）
-[12/16] PASS  错误码映射：校验类 422 与冲突类 409 覆盖全部关键码
+[12/16] PASS  错误码映射：校验类 400/422 与冲突类 409 覆盖全部关键码
 [13/16] PASS  DDL 1/4：标签唯一索引编译出 NULLS NOT DISTINCT
 [14/16] PASS  DDL 2/4：两个唯一索引都是部分索引（WHERE deleted_at IS NULL）
 [15/16] PASS  DDL 3/4：建表语句包含三条 CHECK 约束名

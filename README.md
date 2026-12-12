@@ -2,7 +2,7 @@
 
 FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块：标签停用、停用前引用统计、停用后新对象选用拦截、既有引用保留并标记 deprecated、引用一键迁移、子标签冲突保护。
 
-> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：一次提交包含建表迁移、领域服务、HTTP 路由、47 条测试（38 条真实 PG16 + 9 条离线）与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
+> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：一次提交包含建表迁移、领域服务、HTTP 路由、52 条测试（38 条真实 PG16 + 14 条离线）与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
 
 ## 接口
 
@@ -12,7 +12,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 | GET | `/api/taxonomy/tags` | 列表，支持 `status` / `parent_id` 过滤 |
 | GET | `/api/taxonomy/tags/{id}` | 详情，含 `deprecated` 标记与 `replacement_id` |
 | GET | `/api/taxonomy/tags/{id}/references` | **停用前引用统计**：总数、按对象类型分组、样例行、子标签、阻断项、`can_deprecate` |
-| POST | `/api/taxonomy/tags/{id}/deprecate` | 停用：`{reason, replacement_id?, migrate_references?}`；有未停用子标签返回 409 |
+| POST | `/api/taxonomy/tags/{id}/deprecate` | 停用：`{reason, replacement_id?, migrate_references?}`，`migrate_references` 默认 true；有未停用子标签返回 409 |
 | POST | `/api/taxonomy/tags/{id}/migrate-references` | 已停用标签的引用一键迁移：`{replacement_id}` |
 | POST | `/api/taxonomy/objects` | 新建对象并选用标签；选用已停用标签返回 422 `tag_deprecated` |
 | GET | `/api/taxonomy/objects/{id}` | 对象详情；既有引用保留并带 `deprecated: true` |
@@ -25,7 +25,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 - **停用后拒绝新选用**：`POST /api/taxonomy/objects` 会先锁定本次选用的标签集合，任一标签 `status=deprecated` 时整单 422，错误体 `detail.code=tag_deprecated` 并列出违规标签 id；事务回滚，不产生半成品对象。
 - **既有引用保留**：停用只写标签行（`status/deprecated_at/deprecated_by/deprecation_reason/replacement_id`），不删除 `taxonomy_tag_references`；对象详情与引用统计都会返回 `deprecated: true`。
 - **子标签先处理**：存在 `status=active` 且未软删除的子标签时，停用返回 409 `has_active_children`，响应带子标签列表；父标签状态保持 `active`。
-- **一键迁移**：`migrate_references` 在停用时或之后单独调用均可；目标标签已被同一对象引用时合并（源引用软删除），返回 `moved` / `merged` 计数。
+- **一键迁移默认开启**：停用时只要提供 `replacement_id`，引用就在同一事务内迁移；显式 `migrate_references=false` 才只停用、保留原引用。没有替代标签时默认不迁移，显式 true 才因缺少替代标签返回 **400 `replacement_required`**。目标标签已引用同一对象时合并（源引用软删除），返回 `moved` / `merged` 计数。
 
 ## 环境要求
 
@@ -81,7 +81,7 @@ export PGHOST=<db-host> PGPORT=5432 PGUSER=postgres PGDATABASE=taxonomy_demo
 export PGPASSWORD='***'          # 运行时注入，勿提交；TAXONOMY_SCHEMA 默认 taxonomy_3253
 
 # A. 零数据库路径（SQLite in-memory，可在任何机器上先跑）
-python -m pytest -q -m offline        # 9 passed：AC1/AC2/AC3 接口行为 + 迁移合并/唯一性/回滚 + org 头校验
+python -m pytest -q -m offline        # 14 passed：AC1/AC2/AC3 接口行为 + 默认/关闭迁移 + 合并/唯一性/回滚 + org 头校验
 python scripts/selfcheck_offline.py   # 不连库：SELFCHECK 16/16 PASS，DDL 4/4 PASS
 
 # B. 真实 PostgreSQL 16 路径（覆盖事务、行锁、真实部分唯一索引）
@@ -89,7 +89,7 @@ python scripts/db_version.py          # 库/schema/服务端版本/表清单
 python scripts/reset_test_schema.py   # 仅首次或确需清库：TAXONOMY_ALLOW_RESET=1 python scripts/reset_test_schema.py
 python -m alembic upgrade head        # 建表，输出 Running upgrade -> 0001
 python -m pytest -q -m pg             # 38 passed（真实 PG16）
-python -m pytest -q                   # 47 passed（38 PG + 9 offline）
+python -m pytest -q                   # 52 passed（38 PG + 14 offline）
 python -m pytest -q --cov=app --cov-report=term-missing   # TOTAL 94%
 python scripts/ac_report.py           # 7/7 checks passed，写 docs/checks/ac-states.log
 ```
@@ -115,7 +115,7 @@ git grep -n -i -E 'password|PGPASSWORD|postgresql\+psycopg|traceback' -- evidenc
 ```text
 app/                 FastAPI 应用：config / db / models / schemas / context / service / api / main
 alembic/             迁移环境与 0001 版本（三张表 + 约束 + 部分唯一索引）
-tests/               47 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验与租户隔离；test_offline_api.py 为 9 条零数据库用例
+tests/               52 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验与租户隔离；test_offline_api.py 为 14 条零数据库用例
 scripts/             版本探针、schema 重建、AC 检查表、证据生成、日志路径归一
 evidence/            真实运行原始输出（命令 + 输出 + EXIT_CODE），绝对路径已归一为 <repo> / <venv>，主机/端口/口令已脱敏；08 为敏感信息自查
 docs/checks/         AC 状态检查表
@@ -130,11 +130,11 @@ docs/checks/         AC 状态检查表
 | AC3 有未处理子标签返回 409 | `app/service.py: deprecate_tag` | `tests/test_ac3_children_guard.py`（7 条） |
 | 引用一键迁移 | `app/service.py: _move_references / migrate_references` | `tests/test_migration.py`（5 条） |
 
-`evidence/03-pytest.log` 为真实 PG16 的 38 passed 原始输出，`evidence/04-coverage.log` 为全量 47 passed 与覆盖率，`evidence/09-offline-api.log` 为清空全部数据库变量后的 9 passed（零数据库路径），`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 16/16 PASS + DDL 4/4 PASS，`evidence/08-secret-scan.log` 为证据目录敏感信息 grep 的实测输出（无命中，`EXIT_CODE=1`）。
+`evidence/03-pytest.log` 为真实 PG16 的 38 passed 原始输出，`evidence/04-coverage.log` 为全量 52 passed 与覆盖率，`evidence/09-offline-api.log` 为清空全部数据库变量后的 14 passed（零数据库路径），`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 16/16 PASS + DDL 4/4 PASS，`evidence/08-secret-scan.log` 为证据目录敏感信息 grep 的实测输出（无命中，`EXIT_CODE=1`）。
 
 ## 说明
 
 - `taxonomy_tags` 上 `(org_id, parent_id, name)` 唯一索引使用 `NULLS NOT DISTINCT` + `WHERE deleted_at IS NULL`，根标签同名也会被拦。
 - 停用状态有 CHECK 约束：`status='deprecated'` 必须与 `deprecated_at IS NOT NULL` 一致，避免半停用状态。
-- 引用表 `(tag_id, object_type, object_id)` 部分唯一索引保证同一对象不会被重复打标，迁移时的合并逻辑依赖它。
+- 引用表 `(tag_id, object_type, object_id)` 部分唯一索引保证同一对象不会被重复打标；迁移合并按 `(object_type, object_id)` 自然键判重，引用行 id 只用于批量 `UPDATE ... WHERE id IN`，不参与判重。
 - **边界分层**：`NULLS NOT DISTINCT` 是 PostgreSQL 专有语义，SQLite 不支持。离线用例把引用表唯一索引显式重建为 SQLite 部分唯一索引（`WHERE deleted_at IS NULL`），只验证去重与历史行放行；PG 专有 DDL 由 `scripts/selfcheck_offline.py` 用 PostgreSQL 方言编译断言（`DDL 4/4 PASS`），并在 `tests/test_migration.py` 的真实 PG16 用例中覆盖。因此离线测试是快速回归，不替代 AC 的 PG 证据。

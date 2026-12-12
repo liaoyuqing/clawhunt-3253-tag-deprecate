@@ -11,7 +11,7 @@ def test_migrate_references_after_deprecation(client, db_session):
     old = create_tag(client, "旧标签")
     new = create_tag(client, "新标签")
     objects = [ok(create_object(client, f"企业{i}", [old["id"]]), 201) for i in range(3)]
-    ok(deprecate(client, old["id"], replacement_id=new["id"]))
+    ok(deprecate(client, old["id"], replacement_id=new["id"], migrate=False))
     body = ok(migrate(client, old["id"], new["id"]))
     assert body["migration"]["moved"] == 3
     assert body["migration"]["merged"] == 0
@@ -50,7 +50,7 @@ def test_migration_merges_duplicate_reference(client, db_session):
     new = create_tag(client, "新标签")
     both = ok(create_object(client, "企业甲", [old["id"], new["id"]]), 201)
     only_old = ok(create_object(client, "企业乙", [old["id"]]), 201)
-    ok(deprecate(client, old["id"], replacement_id=new["id"]))
+    ok(deprecate(client, old["id"], replacement_id=new["id"], migrate=False))
     body = ok(migrate(client, old["id"], new["id"]))
     assert body["migration"]["moved"] == 1
     assert body["migration"]["merged"] == 1
