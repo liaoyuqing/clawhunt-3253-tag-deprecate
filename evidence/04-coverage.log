@@ -1,4 +1,4 @@
-..............................................................           [100%]
+....................................................................     [100%]
 ============================== warnings summary ===============================
 .venv\Lib\site-packages\fastapi\testclient.py:1
   <repo>\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
@@ -20,5 +20,5 @@ app\service.py     226     11     76      6    94%   78, 133, 212->214, 215, 358
 ------------------------------------------------------------
 TOTAL              463     21    108     13    94%
 
-62 passed, 1 warning in 58.68s
+68 passed, 1 warning in 63.22s (0:01:03)
 EXIT_CODE=0

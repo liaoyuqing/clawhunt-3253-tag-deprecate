@@ -28,6 +28,7 @@ Invoke-Evidence '02-alembic-upgrade' @('-m', 'alembic', 'upgrade', 'head')
 Invoke-Evidence '03-pytest' @('-m', 'pytest', '-q', '-m', 'pg')
 Invoke-Evidence '04-coverage' @('-m', 'pytest', '-q', '--cov=app', '--cov-report=term-missing')
 Invoke-Evidence '05-ac-states' @('scripts/ac_report.py')
+Invoke-Evidence '10-demo-offline' @('scripts/demo_offline.py')
 
 # 09 runs before sanitizing so its log is included in 06 and 08.
 # It deliberately clears every database variable to prove the offline path needs no PostgreSQL.

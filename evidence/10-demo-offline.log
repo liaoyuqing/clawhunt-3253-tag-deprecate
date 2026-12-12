@@ -1,0 +1,10 @@
+STEP1 OK tags=3 objects=2
+STEP2 OK references_retained=2
+STEP3 OK status=409 code=has_active_children
+STEP4 OK status=200 parent=deprecated
+STEP5 OK status=409 code=tag_not_deprecated
+STEP6 OK status=400 code=replacement_required
+STEP7 OK moved=2 references_on_target=2
+STEP8 OK merged=1 references_on_target=2
+DEMO_ALL_OK
+EXIT_CODE=0
