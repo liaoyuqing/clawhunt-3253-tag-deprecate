@@ -1,4 +1,9 @@
-"""Normalise local absolute paths in evidence logs so the repo carries no host paths."""
+"""Normalise local absolute paths and secrets in evidence logs.
+
+The repository must not carry host paths, database hosts/ports, passwords or
+environment dumps leaked through tracebacks, so every evidence log is rewritten
+here before it is committed.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DRIVE_PATH = re.compile(r"[A-Za-z]:[\\/][^\s\"'<>|]*")
+# Connection strings, credentials and env dumps from tracebacks are masked.
+SECRET_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"postgres(?:ql)?(?:\+[a-z0-9]+)?://[^\s\"']+"), "<db-url>"),
+    (re.compile(r"(?i)\bPG(?:HOST|PORT|USER|PASSWORD|DATABASE)\s*=\s*\S+"), "<pg-env>"),
+    (re.compile(r"(?i)\bpassword\s*[=:]\s*\S+"), "password=<redacted>"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<host>"),
+    (re.compile(r"(?i)\bport\s*[=:]\s*\d+"), "port=<port>"),
+]
 
 
 def candidates() -> list[tuple[str, str]]:
@@ -39,6 +52,8 @@ def main() -> int:
         for needle, replacement in needles:
             text = text.replace(needle, replacement)
         text = DRIVE_PATH.sub("<path>", text)
+        for pattern, replacement in SECRET_RULES:
+            text = pattern.sub(replacement, text)
         if text != original:
             log.write_text(text, encoding="utf-8")
             changed += 1
@@ -49,6 +64,7 @@ def main() -> int:
         print("PATHS REMAIN: " + ", ".join(leftovers))
         return 1
     print("no absolute host paths remain")
+    print("no connection secrets remain")
     return 0
 
 

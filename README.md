@@ -36,11 +36,14 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 
 ## 安装
 
+POSIX（Linux / macOS）为主路径：
+
 ```bash
-python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements.txt   # Windows
-# .venv/bin/python -m pip install -r requirements.txt    # Linux / macOS
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
 ```
+
+Windows PowerShell 对照（另开一行执行）：`py -3 -m venv .venv; .\.venv\Scripts\Activate.ps1; pip install -r requirements.txt`。
 
 ## 配置
 
@@ -68,13 +71,24 @@ export PGHOST=db.example.internal PGPORT=5432 PGUSER=postgres \
 ## 建表与验证
 
 ```bash
-python scripts/db_version.py            # 打印库/schema/服务端版本/表清单
-python -m alembic upgrade head          # 建表（schema 内 alembic_version 独立）
-python -m pytest -v                     # 38 条测试，真实 PG16
-python -m pytest -q --cov=app --cov-report=term-missing
-python scripts/ac_report.py             # 逐条 AC 检查表，写 docs/checks/ac-states.log
-python scripts/selfcheck_offline.py     # 离线自检：不连数据库，SELFCHECK 12/12 PASS
+git clone https://github.com/liaoyuqing/clawhunt-3253-tag-deprecate.git
+cd clawhunt-3253-tag-deprecate
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+
+export PGHOST=<db-host> PGPORT=5432 PGUSER=postgres PGDATABASE=taxonomy_demo
+export PGPASSWORD='***'          # 运行时注入，勿提交；TAXONOMY_SCHEMA 默认 taxonomy_3253
+
+python scripts/db_version.py          # 库/schema/服务端版本/表清单
+python scripts/reset_test_schema.py   # 仅首次或确需清库：TAXONOMY_ALLOW_RESET=1 python scripts/reset_test_schema.py
+python -m alembic upgrade head        # 建表，输出 Running upgrade -> 0001
+python -m pytest -q                   # 38 passed（真实 PG16）
+python -m pytest -q --cov=app --cov-report=term-missing   # TOTAL 94%
+python scripts/ac_report.py           # 7/7 checks passed，写 docs/checks/ac-states.log
+python scripts/selfcheck_offline.py   # 不连库：SELFCHECK 12/12 PASS
 ```
+
+Windows 对照：把 `. .venv/bin/activate` 换成 `.\.venv\Scripts\Activate.ps1`，环境变量换成 `$env:PGHOST='<db-host>'; $env:PGPORT='5432'; $env:PGUSER='postgres'; $env:PGPASSWORD='***'; $env:PGDATABASE='taxonomy_demo'`，其余命令相同。
 
 PowerShell 一键复跑全部证据（输出写入 `evidence/`，每份末尾带 `EXIT_CODE=`）：
 
@@ -84,6 +98,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_evidence.ps1
 
 重建测试 schema（仅在确需清库时）：`TAXONOMY_ALLOW_RESET=1 python scripts/reset_test_schema.py`。
 
+证据日志脱敏与自查：`scripts/sanitize_evidence.py` 会把绝对路径归一为 `<repo>` / `<venv>`，并剥离数据库主机、端口、`PG*` 环境变量、口令、`postgresql+psycopg://` 连接串以及 traceback 中打印的环境变量；输出见 `evidence/06-sanitize-paths.log`。证据目录另跑一次敏感信息自查（无命中时 `git grep` 退出码为 1，实测输出见 `evidence/08-secret-scan.log`）：
+
+```bash
+git grep -n -i -E 'password|PGPASSWORD|postgresql\+psycopg|traceback' -- evidence ':!evidence/08-secret-scan.log'
+```
+
 ## 目录
 
 ```text
@@ -91,7 +111,7 @@ app/                 FastAPI 应用：config / db / models / schemas / context /
 alembic/             迁移环境与 0001 版本（三张表 + 约束 + 部分唯一索引）
 tests/               38 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验与租户隔离
 scripts/             版本探针、schema 重建、AC 检查表、证据生成、日志路径归一
-evidence/            真实运行原始输出（命令 + 输出 + EXIT_CODE），本地绝对路径已归一为 <repo> / <venv>
+evidence/            真实运行原始输出（命令 + 输出 + EXIT_CODE），绝对路径已归一为 <repo> / <venv>，主机/端口/口令已脱敏；08 为敏感信息自查
 docs/checks/         AC 状态检查表
 ```
 
@@ -104,7 +124,7 @@ docs/checks/         AC 状态检查表
 | AC3 有未处理子标签返回 409 | `app/service.py: deprecate_tag` | `tests/test_ac3_children_guard.py`（7 条） |
 | 引用一键迁移 | `app/service.py: _move_references / migrate_references` | `tests/test_migration.py`（5 条） |
 
-`evidence/03-pytest.log` 为 38 passed 的原始输出，`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 12/12 PASS。
+`evidence/03-pytest.log` 为 38 passed 的原始输出，`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 12/12 PASS，`evidence/08-secret-scan.log` 为证据目录敏感信息 grep 的实测输出（无命中，`EXIT_CODE=1`）。
 
 ## 说明
 

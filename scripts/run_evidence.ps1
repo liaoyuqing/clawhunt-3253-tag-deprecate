@@ -1,18 +1,18 @@
-# 生成 evidence/ 下的原始输出；需要标准 libpq 环境变量 PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE（见 README）。
+# Regenerate evidence/*.log; requires libpq env vars PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE (see README).
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $env:PYTHONUTF8 = '1'
 $env:PYTHONIOENCODING = 'utf-8'
-$python = Join-Path $root ".venv\Scripts\python.exe"
-if (-not (Test-Path $python)) { $python = "python" }
-$evidence = Join-Path $root "evidence"
+$python = Join-Path $root '.venv\Scripts\python.exe'
+if (-not (Test-Path $python)) { $python = 'python' }
+$evidence = Join-Path $root 'evidence'
 New-Item -ItemType Directory -Force -Path $evidence | Out-Null
 
 function Invoke-Evidence {
     param([string]$Name, [string[]]$Arguments)
     $log = Join-Path $evidence "$Name.log"
-    $env:TAXONOMY_ALLOW_RESET = if ($Name -eq "01-reset-schema") { "1" } else { "0" }
+    $env:TAXONOMY_ALLOW_RESET = if ($Name -eq '01-reset-schema') { '1' } else { '0' }
     $quoted = ($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
     $line = '"' + $python + '" ' + $quoted + ' > "' + $log + '" 2>&1'
     cmd /c $line | Out-Null
@@ -28,7 +28,17 @@ Invoke-Evidence '02-alembic-upgrade' @('-m', 'alembic', 'upgrade', 'head')
 Invoke-Evidence '03-pytest' @('-m', 'pytest', '-v')
 Invoke-Evidence '04-coverage' @('-m', 'pytest', '-q', '--cov=app', '--cov-report=term-missing')
 Invoke-Evidence '05-ac-states' @('scripts/ac_report.py')
-$env:TAXONOMY_DEPS_VENV = if (Test-Path (Join-Path $root ".venv")) { (Get-Item (Join-Path $root ".venv")).Target -join '' } else { '' }
+$env:TAXONOMY_DEPS_VENV = if (Test-Path (Join-Path $root '.venv')) { (Get-Item (Join-Path $root '.venv')).Target -join '' } else { '' }
 Invoke-Evidence '06-sanitize-paths' @('scripts/sanitize_evidence.py')
 Invoke-Evidence '07-offline-selfcheck' @('scripts/selfcheck_offline.py')
+# 08: evidence must not carry passwords / DSNs / hosts / tracebacks. git grep exits 1 when nothing matches.
+$scanLog = Join-Path $evidence '08-secret-scan.log'
+$pattern = 'password|PGPASSWORD|postgresql\+psycopg|8\.137\.|traceback'
+$scanCmd = 'git grep -n -i -E "' + $pattern + '" -- evidence ":!evidence/08-secret-scan.log"'
+Set-Content -Path $scanLog -Value ('$ ' + $scanCmd + '   # exit 1 = no matches') -Encoding ascii
+cmd /c ($scanCmd + ' >> "' + $scanLog + '" 2>&1')
+$scanExit = $LASTEXITCODE
+Add-Content -Path $scanLog -Value "EXIT_CODE=$scanExit" -Encoding ascii
+Write-Host ("08-secret-scan: exit {0}" -f $scanExit)
+if ($scanExit -ne 1) { exit 9 }
 Write-Host 'ALL EVIDENCE COMMANDS PASSED'

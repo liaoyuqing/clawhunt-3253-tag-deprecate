@@ -52,5 +52,5 @@ tests/test_validation.py::test_unknown_object_returns_404 PASSED         [100%]
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: http<path>
-======================= 38 passed, 1 warning in 48.97s ========================
+======================= 38 passed, 1 warning in 52.78s ========================
 EXIT_CODE=0

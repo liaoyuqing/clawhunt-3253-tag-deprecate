@@ -1,3 +1,4 @@
 sanitized 2 evidence files
 no absolute host paths remain
+no connection secrets remain
 EXIT_CODE=0

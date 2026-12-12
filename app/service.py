@@ -175,12 +175,22 @@ def list_tags(
     return {"items": items, "count": len(items)}
 
 
-def _children(session: Session, org_id: uuid.UUID, tag_id: uuid.UUID) -> list[Tag]:
+def _children(
+    session: Session,
+    org_id: uuid.UUID,
+    tag_id: uuid.UUID,
+    *,
+    for_update: bool = False,
+) -> list[Tag]:
+    """取直接子标签。for_update=True 时对子行加 FOR UPDATE，供停用的 409 判定使用。"""
+
     stmt = (
         select(Tag)
         .where(Tag.org_id == org_id, Tag.parent_id == tag_id, Tag.deleted_at.is_(None))
         .order_by(Tag.sort_order, Tag.name)
     )
+    if for_update:
+        stmt = stmt.with_for_update()
     return list(session.execute(stmt).scalars().all())
 
 
@@ -325,10 +335,16 @@ def deprecate_tag(
     tag_id: uuid.UUID,
     payload: DeprecateRequest,
 ) -> dict[str, Any]:
-    """停用标签：先查子标签阻断项，再落停用标记，可选迁移引用。"""
+    """停用标签：先查子标签阻断项，再落停用标记，可选迁移引用。
+
+    并发正确性：本函数在单个事务里先对标签行与直接子标签行都取 FOR UPDATE。外键
+    ``parent_id -> taxonomy_tags.id`` 的插入检查会对父行取 FOR KEY SHARE，与父行的
+    FOR UPDATE 冲突，因此并发插入子标签会被阻塞到本事务结束；「读子标签 -> 判 409 ->
+    写停用标记」因此是原子的，不会出现刚判定无子标签、提交前又冒出 active 子标签。
+    """
 
     tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
-    children = _children(session, ctx.org_id, tag_id)
+    children = _children(session, ctx.org_id, tag_id, for_update=True)
     active_children = [child for child in children if child.status == "active"]
     code = evaluate_deprecation(
         tag_status=tag.status,
