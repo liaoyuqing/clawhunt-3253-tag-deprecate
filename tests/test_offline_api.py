@@ -320,7 +320,7 @@ def test_deprecate_migrates_by_default_when_replacement_given(offline_client) ->
     keep_stats = client.get(
         f"/api/taxonomy/tags/{keep['id']}/references", headers=headers()
     ).json()
-    assert keep_stats["total_references"] == 1
+    assert keep_stats["total"] == 1
     detail = client.get(f"/api/taxonomy/objects/{object_id}", headers=headers()).json()
     assert [item["id"] for item in detail["tags"]] == [keep["id"]]
 
@@ -352,7 +352,7 @@ def test_explicit_false_keeps_references_deprecated(offline_client) -> None:
     keep_stats = client.get(
         f"/api/taxonomy/tags/{keep['id']}/references", headers=headers()
     ).json()
-    assert keep_stats["total_references"] == 0
+    assert keep_stats["total"] == 0
     detail = client.get(f"/api/taxonomy/objects/{object_id}", headers=headers()).json()
     assert [item["id"] for item in detail["tags"]] == [retire["id"]]
     assert detail["tags"][0]["deprecated"] is True
@@ -382,7 +382,7 @@ def test_natural_key_dedup_moves_one_and_merges_one(offline_client) -> None:
     keep_stats = client.get(
         f"/api/taxonomy/tags/{keep['id']}/references", headers=headers()
     ).json()
-    assert keep_stats["total_references"] == 2
+    assert keep_stats["total"] == 2
     for object_id in (both_id, only_old_id):
         detail = client.get(
             f"/api/taxonomy/objects/{object_id}", headers=headers()

@@ -9,16 +9,16 @@
 ---------- coverage: platform win32, python 3.11.16-final-0 ----------
 Name             Stmts   Miss Branch BrPart  Cover   Missing
 ------------------------------------------------------------
-app\api.py          37      1      0      0    97%   108
+app\api.py          37      1      0      0    97%   109
 app\config.py       37      3     12      3    88%   47, 55, 57
 app\context.py      26      1      4      1    93%   30
 app\db.py           12      0      0      0   100%
 app\main.py         12      0      0      0   100%
 app\models.py       42      0      0      0   100%
 app\schemas.py      46      3      8      3    89%   23, 67, 75
-app\service.py     204     10     74      5    94%   75, 169->171, 172, 298, 433, 575-580
+app\service.py     205     10     72      5    94%   78, 172->174, 175, 318, 458, 600-605
 ------------------------------------------------------------
-TOTAL              416     18     98     12    94%
+TOTAL              417     18     96     12    94%
 
-52 passed, 1 warning in 56.94s
+52 passed, 1 warning in 58.61s
 EXIT_CODE=0

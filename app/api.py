@@ -53,12 +53,13 @@ def get_tag(
 @router.get("/tags/{tag_id}/references")
 def get_tag_references(
     tag_id: uuid.UUID,
+    limit: int = Query(default=20, ge=1, le=100),
     ctx: RequestContext = Depends(request_context),
     session: Session = Depends(get_session),
 ) -> dict:
-    """停用前引用统计：总数、按对象类型分组、样例行与阻断项。"""
+    """停用前引用统计：总数、分组、样例行（可用 limit 截断）与阻断项。"""
 
-    return service.reference_stats(session, ctx.org_id, tag_id)
+    return service.reference_stats(session, ctx.org_id, tag_id, limit=limit)
 
 
 @router.post("/tags/{tag_id}/deprecate")

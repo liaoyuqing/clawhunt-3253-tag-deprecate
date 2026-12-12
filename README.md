@@ -11,7 +11,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 | POST | `/api/taxonomy/tags` | 新建标签（同一父节点下名称唯一；父标签已停用时 409） |
 | GET | `/api/taxonomy/tags` | 列表，支持 `status` / `parent_id` 过滤 |
 | GET | `/api/taxonomy/tags/{id}` | 详情，含 `deprecated` 标记与 `replacement_id` |
-| GET | `/api/taxonomy/tags/{id}/references` | **停用前引用统计**：总数、按对象类型分组、样例行、子标签、阻断项、`can_deprecate` |
+| GET | `/api/taxonomy/tags/{id}/references` | **停用前引用统计**：`total`、`by_object_type`、`items`（`?limit=1..100`，默认 20；`truncated` 标记截断）、子标签、阻断项、`can_deprecate` |
 | POST | `/api/taxonomy/tags/{id}/deprecate` | 停用：`{reason, replacement_id?, migrate_references?}`，`migrate_references` 默认 true；有未停用子标签返回 409 |
 | POST | `/api/taxonomy/tags/{id}/migrate-references` | 已停用标签的引用一键迁移：`{replacement_id}` |
 | POST | `/api/taxonomy/objects` | 新建对象并选用标签；选用已停用标签返回 422 `tag_deprecated` |
@@ -25,7 +25,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 - **停用后拒绝新选用**：`POST /api/taxonomy/objects` 会先锁定本次选用的标签集合，任一标签 `status=deprecated` 时整单 422，错误体 `detail.code=tag_deprecated` 并列出违规标签 id；事务回滚，不产生半成品对象。
 - **既有引用保留**：停用只写标签行（`status/deprecated_at/deprecated_by/deprecation_reason/replacement_id`），不删除 `taxonomy_tag_references`；对象详情与引用统计都会返回 `deprecated: true`。
 - **子标签先处理**：存在 `status=active` 且未软删除的子标签时，停用返回 409 `has_active_children`，响应带子标签列表；父标签状态保持 `active`。
-- **一键迁移默认开启**：停用时只要提供 `replacement_id`，引用就在同一事务内迁移；显式 `migrate_references=false` 才只停用、保留原引用。没有替代标签时默认不迁移，显式 true 才因缺少替代标签返回 **400 `replacement_required`**。目标标签已引用同一对象时合并（源引用软删除），返回 `moved` / `merged` 计数。
+- **一键迁移默认开启**：停用时只要提供 `replacement_id`，引用就在同一事务内迁移；显式 `migrate_references=false` 才只停用、保留原引用。没有替代标签时默认不迁移，显式 true 才因缺少替代标签返回 **400 `replacement_required`**。目标标签已引用同一对象时合并（源引用软删除），否则改挂，返回 `moved` / `merged` 计数；迁移按 500 行一批 UPDATE，不做 ORM 同步。
 
 ## 环境要求
 

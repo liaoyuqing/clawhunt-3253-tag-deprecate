@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Any
 
@@ -16,6 +17,8 @@ from app.models import Tag, TaggedObject, TagReference
 from app.schemas import DeprecateRequest, ObjectCreate, TagCreate
 
 MAX_REFERENCES_IN_STATS = 20
+# 引用行迁移按批 UPDATE，避免单条 SQL 的 IN 参数过多。
+BATCH_SIZE = 500
 
 # 错误码 -> HTTP 状态：路由与纯逻辑共用，离线自检直接断言这张表。
 ERROR_STATUS: dict[str, int] = {
@@ -215,8 +218,13 @@ def reference_summary(session: Session, org_id: uuid.UUID, tag_id: uuid.UUID) ->
     }
 
 
-def reference_stats(session: Session, org_id: uuid.UUID, tag_id: uuid.UUID) -> dict[str, Any]:
-    """停用前的引用统计接口：数量、分组、子标签与阻断项。"""
+def reference_stats(
+    session: Session,
+    org_id: uuid.UUID,
+    tag_id: uuid.UUID,
+    limit: int = MAX_REFERENCES_IN_STATS,
+) -> dict[str, Any]:
+    """停用前的引用统计接口：总数、分组、样例行、子标签与阻断项。"""
 
     tag = get_tag(session, org_id, tag_id)
     summary = reference_summary(session, org_id, tag_id)
@@ -236,7 +244,7 @@ def reference_stats(session: Session, org_id: uuid.UUID, tag_id: uuid.UUID) -> d
         )
         .where(*where)
         .order_by(TagReference.created_at.desc(), TagReference.id)
-        .limit(MAX_REFERENCES_IN_STATS)
+        .limit(limit)
     ).all()
     deprecated = tag.status == "deprecated"
     references = [
@@ -266,17 +274,24 @@ def reference_stats(session: Session, org_id: uuid.UUID, tag_id: uuid.UUID) -> d
     return {
         "tag": tag_view(tag),
         "deprecated": deprecated,
-        "total_references": summary["total"],
+        "total": summary["total"],
         "by_object_type": summary["by_object_type"],
         "children_total": len(children),
         "active_children": len(active_children),
         "children": [tag_view(child) for child in children],
         "blockers": blockers,
         "can_deprecate": tag.status == "active" and not active_children,
-        "references": references,
-        "references_truncated": summary["total"] > len(references),
+        "items": references,
+        "truncated": summary["total"] > len(references),
         "generated_at": _iso(_now()),
     }
+
+
+def _chunks(ids: list[uuid.UUID], size: int = BATCH_SIZE) -> Iterator[list[uuid.UUID]]:
+    """按固定大小切分 id 列表，供批量 UPDATE 使用。"""
+
+    for start in range(0, len(ids), size):
+        yield ids[start : start + size]
 
 
 def _move_references(
@@ -285,22 +300,26 @@ def _move_references(
     source_tag_id: uuid.UUID,
     replacement_tag_id: uuid.UUID,
 ) -> dict[str, int]:
-    """把引用从源标签搬到替代标签；替代标签已引用同一对象时合并（软删除重复行）。"""
+    """把源标签的未删除引用迁到替代标签，重复自然键则软删源行。
 
-    rows = session.execute(
+    判重只按自然键 ``(object_type, object_id)``：merge 表示替代标签已经引用同一
+    对象，源行软删除；move 表示替代标签没有该对象，源行改挂 ``tag_id``。批量
+    UPDATE 不触发 ORM 同步，函数结束后由调用方 commit 并 refresh 标签。
+    """
+
+    source_rows = session.execute(
         select(TagReference.id, TagReference.object_type, TagReference.object_id).where(
             TagReference.org_id == org_id,
             TagReference.tag_id == source_tag_id,
             TagReference.deleted_at.is_(None),
         )
     ).all()
-    if not rows:
+    if not source_rows:
         return {"moved": 0, "merged": 0}
-    # 判重只按自然键 (object_type, object_id)；引用行 id 仅用于 UPDATE ... WHERE id IN，
-    # 不能参与判重，否则同一对象在两条不同代理 id 的记录下会被误判为不同引用。
-    existing_natural_keys = {
-        (row[0], row[1])
-        for row in session.execute(
+    # 源行含 id，但 id 只用于 UPDATE ... WHERE id IN，不参与判重。
+    replacement_keys = {
+        (object_type, object_id)
+        for object_type, object_id in session.execute(
             select(TagReference.object_type, TagReference.object_id).where(
                 TagReference.org_id == org_id,
                 TagReference.tag_id == replacement_tag_id,
@@ -308,25 +327,31 @@ def _move_references(
             )
         ).all()
     }
-    move_ids: list[uuid.UUID] = []
-    merge_ids: list[uuid.UUID] = []
-    for reference_id, object_type, object_id in rows:
-        if (object_type, object_id) in existing_natural_keys:
-            merge_ids.append(reference_id)
-        else:
-            move_ids.append(reference_id)
+    # 重复：替代标签已有同一对象，软删源行；唯一：源行改挂 tag_id。
+    merge_ids = [
+        reference_id
+        for reference_id, object_type, object_id in source_rows
+        if (object_type, object_id) in replacement_keys
+    ]
+    move_ids = [
+        reference_id
+        for reference_id, object_type, object_id in source_rows
+        if (object_type, object_id) not in replacement_keys
+    ]
     now = _now()
-    if merge_ids:
+    for chunk in _chunks(merge_ids):
         session.execute(
             update(TagReference)
-            .where(TagReference.id.in_(merge_ids))
+            .where(TagReference.id.in_(chunk))
             .values(deleted_at=now, updated_at=now)
+            .execution_options(synchronize_session=False)
         )
-    if move_ids:
+    for chunk in _chunks(move_ids):
         session.execute(
             update(TagReference)
-            .where(TagReference.id.in_(move_ids))
+            .where(TagReference.id.in_(chunk))
             .values(tag_id=replacement_tag_id, updated_at=now)
+            .execution_options(synchronize_session=False)
         )
     return {"moved": len(move_ids), "merged": len(merge_ids)}
 

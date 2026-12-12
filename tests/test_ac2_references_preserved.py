@@ -22,7 +22,7 @@ def test_reference_statistics_before_deprecation(client):
     create_object(client, "企业乙", [tag["id"]])
     create_object(client, "知识库条目", [tag["id"]], object_type="knowledge_article")
     stats = ok(client.get(f"/api/taxonomy/tags/{tag['id']}/references", headers=headers()))
-    assert stats["total_references"] == 3
+    assert stats["total"] == 3
     assert stats["by_object_type"] == [
         {"object_type": "member_company", "count": 2},
         {"object_type": "knowledge_article", "count": 1},
@@ -30,9 +30,16 @@ def test_reference_statistics_before_deprecation(client):
     assert stats["deprecated"] is False
     assert stats["can_deprecate"] is True
     assert stats["blockers"] == []
-    assert len(stats["references"]) == 3
-    assert all(item["deprecated"] is False for item in stats["references"])
-    assert all(item["object_title"] for item in stats["references"])
+    assert len(stats["items"]) == 3
+    assert stats["truncated"] is False
+    assert all(item["deprecated"] is False for item in stats["items"])
+    assert all(item["object_title"] for item in stats["items"])
+    limited = ok(client.get(
+        f"/api/taxonomy/tags/{tag['id']}/references?limit=2", headers=headers()
+    ))
+    assert limited["total"] == 3
+    assert len(limited["items"]) == 2
+    assert limited["truncated"] is True
 
 
 def test_existing_references_survive_deprecation(client, db_session):
@@ -58,11 +65,11 @@ def test_reference_endpoint_marks_deprecated_after_deprecation(client):
     ok(create_object(client, "企业甲", [tag["id"]]), 201)
     ok(deprecate(client, tag["id"]))
     stats = ok(client.get(f"/api/taxonomy/tags/{tag['id']}/references", headers=headers()))
-    assert stats["total_references"] == 1
+    assert stats["total"] == 1
     assert stats["deprecated"] is True
     assert stats["can_deprecate"] is False
-    assert stats["references"][0]["deprecated"] is True
-    assert stats["references"][0]["tag_status"] == "deprecated"
+    assert stats["items"][0]["deprecated"] is True
+    assert stats["items"][0]["tag_status"] == "deprecated"
     codes = [blocker["code"] for blocker in stats["blockers"]]
     assert "tag_already_deprecated" in codes
 
@@ -81,7 +88,7 @@ def test_deprecation_response_reports_counts_before(client):
 def test_deprecation_without_references_succeeds(client):
     tag = create_tag(client, "空标签")
     stats = ok(client.get(f"/api/taxonomy/tags/{tag['id']}/references", headers=headers()))
-    assert stats["total_references"] == 0
+    assert stats["total"] == 0
     body = ok(deprecate(client, tag["id"]))
     assert body["reference_summary_before"]["total"] == 0
     assert body["tag"]["status"] == "deprecated"

@@ -19,8 +19,8 @@ def test_migrate_references_after_deprecation(client, db_session):
     assert body["tag"]["replacement_id"] == new["id"]
     old_stats = ok(client.get(f"/api/taxonomy/tags/{old['id']}/references", headers=headers()))
     new_stats = ok(client.get(f"/api/taxonomy/tags/{new['id']}/references", headers=headers()))
-    assert old_stats["total_references"] == 0
-    assert new_stats["total_references"] == 3
+    assert old_stats["total"] == 0
+    assert new_stats["total"] == 3
     detail = ok(client.get(f"/api/taxonomy/objects/{objects[0]['id']}", headers=headers()))
     assert [item["id"] for item in detail["tags"]] == [new["id"]]
     moved_rows = db_session.execute(
@@ -41,8 +41,8 @@ def test_one_shot_migration_during_deprecation(client):
     assert body["migrated_references"] == 2
     old_stats = ok(client.get(f"/api/taxonomy/tags/{old['id']}/references", headers=headers()))
     new_stats = ok(client.get(f"/api/taxonomy/tags/{new['id']}/references", headers=headers()))
-    assert old_stats["total_references"] == 0
-    assert new_stats["total_references"] == 2
+    assert old_stats["total"] == 0
+    assert new_stats["total"] == 2
 
 
 def test_migration_merges_duplicate_reference(client, db_session):
