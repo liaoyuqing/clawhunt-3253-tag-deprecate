@@ -1,0 +1,55 @@
+============================= test session starts =============================
+platform win32 -- Python 3.11.16, pytest-8.4.2, pluggy-1.7.0 -- <repo>\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: <repo>
+configfile: pytest.ini
+testpaths: tests
+plugins: anyio-4.16.0, cov-6.0.0
+collecting ... collected 37 items
+
+tests/test_ac1_selection_guard.py::test_active_tag_can_be_selected PASSED [  2%]
+tests/test_ac1_selection_guard.py::test_deprecated_tag_is_rejected_for_new_object PASSED [  5%]
+tests/test_ac1_selection_guard.py::test_mixed_selection_is_rejected_and_names_offender PASSED [  8%]
+tests/test_ac1_selection_guard.py::test_rejected_selection_persists_nothing PASSED [ 10%]
+tests/test_ac1_selection_guard.py::test_object_without_tags_is_still_allowed PASSED [ 13%]
+tests/test_ac1_selection_guard.py::test_unknown_tag_is_rejected PASSED   [ 16%]
+tests/test_ac1_selection_guard.py::test_deprecated_tag_is_listed_with_flag PASSED [ 18%]
+tests/test_ac2_references_preserved.py::test_reference_statistics_before_deprecation PASSED [ 21%]
+tests/test_ac2_references_preserved.py::test_existing_references_survive_deprecation PASSED [ 24%]
+tests/test_ac2_references_preserved.py::test_reference_endpoint_marks_deprecated_after_deprecation PASSED [ 27%]
+tests/test_ac2_references_preserved.py::test_deprecation_response_reports_counts_before PASSED [ 29%]
+tests/test_ac2_references_preserved.py::test_deprecation_without_references_succeeds PASSED [ 32%]
+tests/test_ac3_children_guard.py::test_parent_with_active_child_returns_409 PASSED [ 35%]
+tests/test_ac3_children_guard.py::test_parent_stays_active_after_409 PASSED [ 37%]
+tests/test_ac3_children_guard.py::test_parent_can_be_deprecated_after_children_handled PASSED [ 40%]
+tests/test_ac3_children_guard.py::test_soft_deleted_child_does_not_block PASSED [ 43%]
+tests/test_ac3_children_guard.py::test_grandchild_blocks_grandparent PASSED [ 45%]
+tests/test_ac3_children_guard.py::test_reference_stats_reports_active_children PASSED [ 48%]
+tests/test_ac3_children_guard.py::test_deprecated_parent_rejects_new_child PASSED [ 51%]
+tests/test_migration.py::test_migrate_references_after_deprecation PASSED [ 54%]
+tests/test_migration.py::test_one_shot_migration_during_deprecation PASSED [ 56%]
+tests/test_migration.py::test_migration_merges_duplicate_reference PASSED [ 59%]
+tests/test_migration.py::test_migration_requires_deprecated_tag PASSED   [ 62%]
+tests/test_migration.py::test_migration_requires_active_replacement PASSED [ 64%]
+tests/test_validation.py::test_deprecate_requires_reason PASSED          [ 67%]
+tests/test_validation.py::test_deprecate_unknown_tag_returns_404 PASSED  [ 70%]
+tests/test_validation.py::test_second_deprecation_returns_409 PASSED     [ 72%]
+tests/test_validation.py::test_migration_requires_replacement_id PASSED  [ 75%]
+tests/test_validation.py::test_replacement_cannot_be_self PASSED         [ 78%]
+tests/test_validation.py::test_replacement_must_be_active PASSED         [ 81%]
+tests/test_validation.py::test_tenant_isolation_hides_foreign_tag PASSED [ 83%]
+tests/test_validation.py::test_foreign_tag_cannot_be_selected PASSED     [ 86%]
+tests/test_validation.py::test_duplicate_tag_name_is_rejected PASSED     [ 89%]
+tests/test_validation.py::test_same_name_allowed_under_different_parents PASSED [ 91%]
+tests/test_validation.py::test_healthz_reports_database PASSED           [ 94%]
+tests/test_validation.py::test_missing_org_header_is_rejected PASSED     [ 97%]
+tests/test_validation.py::test_unknown_object_returns_404 PASSED         [100%]
+
+============================== warnings summary ===============================
+.venv\Lib\site-packages\fastapi\testclient.py:1
+  <repo>\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: http<path>
+======================= 37 passed, 1 warning in 49.73s ========================
+EXIT_CODE=0

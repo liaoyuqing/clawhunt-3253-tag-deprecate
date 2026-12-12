@@ -1,0 +1,12 @@
+AC | ITEM | EXPECTED | ACTUAL | RESULT | EVIDENCE
+|----|--------------------------------|------------------------------------------|------------------------------------------|--------|
+AC1 | new_object_with_deprecated_tag | HTTP 422 code=tag_deprecated | HTTP 422 code=tag_deprecated | PASS | tests/test_ac1_selection_guard.py::test_deprecated_tag_is_rejected_for_new_object
+AC1 | rejected_selection_persists_nothing | objects=0 | objects=0 | PASS | tests/test_ac1_selection_guard.py::test_rejected_selection_persists_nothing
+AC2 | reference_rows_after_deprecation | tag_count=1 | tag_count=1 | PASS | tests/test_ac2_references_preserved.py::test_existing_references_survive_deprecation
+AC2 | object_detail_deprecated_flag | deprecated=true | deprecated=true | PASS | tests/test_ac2_references_preserved.py::test_existing_references_survive_deprecation
+AC2 | reference_stats_deprecated_flag | deprecated=true can_deprecate=false | deprecated=true can_deprecate=false | PASS | tests/test_ac2_references_preserved.py::test_reference_endpoint_marks_deprecated_after_deprecation
+AC3 | parent_with_active_child | HTTP 409 code=has_active_children children=1 | HTTP 409 code=has_active_children children=1 | PASS | tests/test_ac3_children_guard.py::test_parent_with_active_child_returns_409
+AC3 | parent_status_after_conflict | status=active | status=active | PASS | tests/test_ac3_children_guard.py::test_parent_stays_active_after_409
+
+SUMMARY: 7/7 checks passed
+EXIT_CODE=0

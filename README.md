@@ -1,0 +1,108 @@
+# 标签停用与引用检查服务（taxonomy tags deprecation）
+
+FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块：标签停用、停用前引用统计、停用后新对象选用拦截、既有引用保留并标记 deprecated、引用一键迁移、子标签冲突保护。
+
+> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：一次提交包含建表迁移、领域服务、HTTP 路由、37 条测试与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/taxonomy/tags` | 新建标签（同一父节点下名称唯一；父标签已停用时 409） |
+| GET | `/api/taxonomy/tags` | 列表，支持 `status` / `parent_id` 过滤 |
+| GET | `/api/taxonomy/tags/{id}` | 详情，含 `deprecated` 标记与 `replacement_id` |
+| GET | `/api/taxonomy/tags/{id}/references` | **停用前引用统计**：总数、按对象类型分组、样例行、子标签、阻断项、`can_deprecate` |
+| POST | `/api/taxonomy/tags/{id}/deprecate` | 停用：`{reason, replacement_id?, migrate_references?}`；有未停用子标签返回 409 |
+| POST | `/api/taxonomy/tags/{id}/migrate-references` | 已停用标签的引用一键迁移：`{replacement_id}` |
+| POST | `/api/taxonomy/objects` | 新建对象并选用标签；选用已停用标签返回 422 `tag_deprecated` |
+| GET | `/api/taxonomy/objects/{id}` | 对象详情；既有引用保留并带 `deprecated: true` |
+| GET | `/healthz` | 存活与数据库探针 |
+
+租户上下文由请求头注入：`X-Org-Id`（必填）、`X-Site-Id`、`X-Actor-Id`（可选）。所有查询都带 `org_id` 条件，跨租户不可见。
+
+## 关键语义
+
+- **停用后拒绝新选用**：`POST /api/taxonomy/objects` 会先锁定本次选用的标签集合，任一标签 `status=deprecated` 时整单 422，错误体 `detail.code=tag_deprecated` 并列出违规标签 id；事务回滚，不产生半成品对象。
+- **既有引用保留**：停用只写标签行（`status/deprecated_at/deprecated_by/deprecation_reason/replacement_id`），不删除 `taxonomy_tag_references`；对象详情与引用统计都会返回 `deprecated: true`。
+- **子标签先处理**：存在 `status=active` 且未软删除的子标签时，停用返回 409 `has_active_children`，响应带子标签列表；父标签状态保持 `active`。
+- **一键迁移**：`migrate_references` 在停用时或之后单独调用均可；目标标签已被同一对象引用时合并（源引用软删除），返回 `moved` / `merged` 计数。
+
+## 环境要求
+
+- Python 3.11+
+- PostgreSQL **16**（真实实例；测试不使用 sqlite / fakeredis）
+- 独立 schema，默认 `taxonomy_3253`；所有对象都建在该 schema 内，不污染 `public`
+
+## 安装
+
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements.txt   # Windows
+# .venv/bin/python -m pip install -r requirements.txt    # Linux / macOS
+```
+
+## 配置
+
+服务只从环境变量读连接信息，仓库内没有任何凭据：
+
+| 变量 | 含义 | 默认 |
+| --- | --- | --- |
+| `PG16_HOST` | 数据库主机 | 必填 |
+| `PG16_PORT` | 端口 | `5432` |
+| `PG16_USER` | 用户 | 必填 |
+| `PG16_PASSWORD` | 口令 | 必填 |
+| `PG16_DB` | 库名 | 必填 |
+| `PG16_SCHEMA` | schema | `taxonomy_3253` |
+
+示例（口令换成自己的，勿提交）：
+
+```bash
+export PG16_HOST=db.example.internal PG16_PORT=5432 PG16_USER=postgres \
+       PG16_PASSWORD=*** PG16_DB=taxonomy_demo PG16_SCHEMA=taxonomy_3253
+```
+
+## 建表与验证
+
+```bash
+python scripts/db_version.py            # 打印库/schema/服务端版本/表清单
+python -m alembic upgrade head          # 建表（schema 内 alembic_version 独立）
+python -m pytest -v                     # 37 条测试，真实 PG16
+python -m pytest -q --cov=app --cov-report=term-missing
+python scripts/ac_report.py             # 逐条 AC 检查表，写 docs/checks/ac-states.log
+```
+
+PowerShell 一键复跑全部证据（输出写入 `evidence/`，每份末尾带 `EXIT_CODE=`）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_evidence.ps1
+```
+
+重建测试 schema（仅在确需清库时）：`TAXONOMY_ALLOW_RESET=1 python scripts/reset_test_schema.py`。
+
+## 目录
+
+```text
+app/                 FastAPI 应用：config / db / models / schemas / context / service / api / main
+alembic/             迁移环境与 0001 版本（三张表 + 约束 + 部分唯一索引）
+tests/               37 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验与租户隔离
+scripts/             版本探针、schema 重建、AC 检查表、证据生成、日志路径归一
+evidence/            真实运行原始输出（命令 + 输出 + EXIT_CODE），本地绝对路径已归一为 <repo> / <venv>
+docs/checks/         AC 状态检查表
+```
+
+## 与验收项的对应
+
+| AC | 实现位置 | 测试 |
+| --- | --- | --- |
+| AC1 停用后新建对象选用被拒 | `app/service.py: create_tagged_object` | `tests/test_ac1_selection_guard.py`（7 条） |
+| AC2 既有引用保留且返回 deprecated | `app/service.py: tag_view / get_tagged_object / reference_stats` | `tests/test_ac2_references_preserved.py`（5 条） |
+| AC3 有未处理子标签返回 409 | `app/service.py: deprecate_tag` | `tests/test_ac3_children_guard.py`（7 条） |
+| 引用一键迁移 | `app/service.py: _move_references / migrate_references` | `tests/test_migration.py`（5 条） |
+
+`evidence/03-pytest.log` 为 37 passed 的原始输出，`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出。
+
+## 说明
+
+- `taxonomy_tags` 上 `(org_id, parent_id, name)` 唯一索引使用 `NULLS NOT DISTINCT` + `WHERE deleted_at IS NULL`，根标签同名也会被拦。
+- 停用状态有 CHECK 约束：`status='deprecated'` 必须与 `deprecated_at IS NOT NULL` 一致，避免半停用状态。
+- 引用表 `(tag_id, object_type, object_id)` 部分唯一索引保证同一对象不会被重复打标，迁移时的合并逻辑依赖它。

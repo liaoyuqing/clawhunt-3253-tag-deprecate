@@ -1,0 +1,487 @@
+"""标签停用、引用统计与引用迁移的领域逻辑。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.context import RequestContext
+from app.models import Tag, TaggedObject, TagReference
+from app.schemas import DeprecateRequest, ObjectCreate, TagCreate
+
+MAX_REFERENCES_IN_STATS = 20
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _fail(status_code: int, code: str, message: str, **extra: Any) -> HTTPException:
+    detail: dict[str, Any] = {"code": code, "message": message}
+    detail.update(extra)
+    return HTTPException(status_code=status_code, detail=detail)
+
+
+def tag_view(tag: Tag) -> dict[str, Any]:
+    """标签的对外表示；deprecated 是给界面用的显式标记。"""
+
+    return {
+        "id": str(tag.id),
+        "org_id": str(tag.org_id),
+        "parent_id": str(tag.parent_id) if tag.parent_id else None,
+        "name": tag.name,
+        "slug": tag.slug,
+        "sort_order": tag.sort_order,
+        "status": tag.status,
+        "deprecated": tag.status == "deprecated",
+        "deprecated_at": _iso(tag.deprecated_at),
+        "deprecation_reason": tag.deprecation_reason,
+        "replacement_id": str(tag.replacement_id) if tag.replacement_id else None,
+        "created_at": _iso(tag.created_at),
+        "updated_at": _iso(tag.updated_at),
+    }
+
+
+def get_tag(
+    session: Session,
+    org_id: uuid.UUID,
+    tag_id: uuid.UUID,
+    *,
+    for_update: bool = False,
+) -> Tag:
+    """按组织取未删除标签；for_update 用于停用 / 迁移的行锁。"""
+
+    stmt = select(Tag).where(Tag.id == tag_id, Tag.org_id == org_id, Tag.deleted_at.is_(None))
+    if for_update:
+        stmt = stmt.with_for_update()
+    tag = session.execute(stmt).scalar_one_or_none()
+    if tag is None:
+        raise _fail(404, "tag_not_found", "标签不存在或已删除", tag_id=str(tag_id))
+    return tag
+
+
+def create_tag(session: Session, ctx: RequestContext, payload: TagCreate) -> Tag:
+    """新建标签；父标签必须是启用状态。"""
+
+    if payload.parent_id is not None:
+        parent = get_tag(session, ctx.org_id, payload.parent_id)
+        if parent.status == "deprecated":
+            raise _fail(409, "parent_deprecated", "父标签已停用，不能再新建子标签", parent_id=str(parent.id))
+    tag = Tag(
+        id=uuid.uuid4(),
+        org_id=ctx.org_id,
+        site_id=ctx.site_id,
+        parent_id=payload.parent_id,
+        name=payload.name,
+        slug=payload.slug,
+        sort_order=payload.sort_order,
+        status="active",
+        created_by=ctx.actor_id,
+    )
+    session.add(tag)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise _fail(409, "duplicate_tag_name", "同一父标签下已存在同名标签") from None
+    session.refresh(tag)
+    return tag
+
+
+def list_tags(
+    session: Session,
+    org_id: uuid.UUID,
+    *,
+    status: str | None = None,
+    parent_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    stmt = select(Tag).where(Tag.org_id == org_id, Tag.deleted_at.is_(None))
+    if status is not None:
+        stmt = stmt.where(Tag.status == status)
+    if parent_id is not None:
+        stmt = stmt.where(Tag.parent_id == parent_id)
+    stmt = stmt.order_by(Tag.sort_order, Tag.name)
+    items = [tag_view(tag) for tag in session.execute(stmt).scalars().all()]
+    return {"items": items, "count": len(items)}
+
+
+def _children(session: Session, org_id: uuid.UUID, tag_id: uuid.UUID) -> list[Tag]:
+    stmt = (
+        select(Tag)
+        .where(Tag.org_id == org_id, Tag.parent_id == tag_id, Tag.deleted_at.is_(None))
+        .order_by(Tag.sort_order, Tag.name)
+    )
+    return list(session.execute(stmt).scalars().all())
+
+
+def reference_summary(session: Session, org_id: uuid.UUID, tag_id: uuid.UUID) -> dict[str, Any]:
+    """引用总数与按对象类型分组的明细（不含样例行）。"""
+
+    where = (
+        TagReference.org_id == org_id,
+        TagReference.tag_id == tag_id,
+        TagReference.deleted_at.is_(None),
+    )
+    total = session.scalar(select(func.count()).select_from(TagReference).where(*where)) or 0
+    rows = session.execute(
+        select(TagReference.object_type, func.count().label("count"))
+        .where(*where)
+        .group_by(TagReference.object_type)
+        .order_by(func.count().desc(), TagReference.object_type)
+    ).all()
+    return {
+        "total": int(total),
+        "by_object_type": [{"object_type": row[0], "count": int(row[1])} for row in rows],
+    }
+
+
+def reference_stats(session: Session, org_id: uuid.UUID, tag_id: uuid.UUID) -> dict[str, Any]:
+    """停用前的引用统计接口：数量、分组、子标签与阻断项。"""
+
+    tag = get_tag(session, org_id, tag_id)
+    summary = reference_summary(session, org_id, tag_id)
+    children = _children(session, org_id, tag_id)
+    active_children = [child for child in children if child.status == "active"]
+    where = (
+        TagReference.org_id == org_id,
+        TagReference.tag_id == tag_id,
+        TagReference.deleted_at.is_(None),
+    )
+    sample = session.execute(
+        select(TagReference, TaggedObject.title)
+        .outerjoin(
+            TaggedObject,
+            (TaggedObject.id == TagReference.object_id)
+            & (TaggedObject.object_type == TagReference.object_type),
+        )
+        .where(*where)
+        .order_by(TagReference.created_at.desc(), TagReference.id)
+        .limit(MAX_REFERENCES_IN_STATS)
+    ).all()
+    deprecated = tag.status == "deprecated"
+    references = [
+        {
+            "reference_id": str(reference.id),
+            "object_type": reference.object_type,
+            "object_id": str(reference.object_id),
+            "object_title": title,
+            "deprecated": deprecated,
+            "tag_status": tag.status,
+            "created_at": _iso(reference.created_at),
+        }
+        for reference, title in sample
+    ]
+    blockers: list[dict[str, Any]] = []
+    if active_children:
+        blockers.append(
+            {
+                "code": "has_active_children",
+                "message": "存在未停用的子标签，需先处理子标签",
+                "count": len(active_children),
+                "children": [str(child.id) for child in active_children],
+            }
+        )
+    if deprecated:
+        blockers.append({"code": "tag_already_deprecated", "message": "标签已停用"})
+    return {
+        "tag": tag_view(tag),
+        "deprecated": deprecated,
+        "total_references": summary["total"],
+        "by_object_type": summary["by_object_type"],
+        "children_total": len(children),
+        "active_children": len(active_children),
+        "children": [tag_view(child) for child in children],
+        "blockers": blockers,
+        "can_deprecate": tag.status == "active" and not active_children,
+        "references": references,
+        "references_truncated": summary["total"] > len(references),
+        "generated_at": _iso(_now()),
+    }
+
+
+def _move_references(
+    session: Session,
+    org_id: uuid.UUID,
+    source_tag_id: uuid.UUID,
+    replacement_tag_id: uuid.UUID,
+) -> dict[str, int]:
+    """把引用从源标签搬到替代标签；替代标签已引用同一对象时合并（软删除重复行）。"""
+
+    rows = session.execute(
+        select(TagReference.id, TagReference.object_type, TagReference.object_id).where(
+            TagReference.org_id == org_id,
+            TagReference.tag_id == source_tag_id,
+            TagReference.deleted_at.is_(None),
+        )
+    ).all()
+    if not rows:
+        return {"moved": 0, "merged": 0}
+    existing = {
+        (row[0], row[1])
+        for row in session.execute(
+            select(TagReference.object_type, TagReference.object_id).where(
+                TagReference.org_id == org_id,
+                TagReference.tag_id == replacement_tag_id,
+                TagReference.deleted_at.is_(None),
+            )
+        ).all()
+    }
+    move_ids: list[uuid.UUID] = []
+    merge_ids: list[uuid.UUID] = []
+    for reference_id, object_type, object_id in rows:
+        if (object_type, object_id) in existing:
+            merge_ids.append(reference_id)
+        else:
+            move_ids.append(reference_id)
+    now = _now()
+    if merge_ids:
+        session.execute(
+            update(TagReference)
+            .where(TagReference.id.in_(merge_ids))
+            .values(deleted_at=now, updated_at=now)
+        )
+    if move_ids:
+        session.execute(
+            update(TagReference)
+            .where(TagReference.id.in_(move_ids))
+            .values(tag_id=replacement_tag_id, updated_at=now)
+        )
+    return {"moved": len(move_ids), "merged": len(merge_ids)}
+
+
+def deprecate_tag(
+    session: Session,
+    ctx: RequestContext,
+    tag_id: uuid.UUID,
+    payload: DeprecateRequest,
+) -> dict[str, Any]:
+    """停用标签：先查子标签阻断项，再落停用标记，可选迁移引用。"""
+
+    tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
+    if tag.status == "deprecated":
+        raise _fail(
+            409,
+            "tag_already_deprecated",
+            "标签已停用",
+            deprecated_at=_iso(tag.deprecated_at),
+        )
+    children = _children(session, ctx.org_id, tag_id)
+    active_children = [child for child in children if child.status == "active"]
+    if active_children:
+        raise _fail(
+            409,
+            "has_active_children",
+            "存在未停用的子标签，请先处理子标签",
+            children=[tag_view(child) for child in active_children],
+        )
+    replacement: Tag | None = None
+    if payload.replacement_id is not None:
+        if payload.replacement_id == tag.id:
+            raise _fail(422, "replacement_is_self", "替代标签不能是标签自身")
+        replacement = get_tag(session, ctx.org_id, payload.replacement_id)
+        if replacement.status != "active":
+            raise _fail(
+                422,
+                "replacement_not_active",
+                "替代标签必须处于启用状态",
+                replacement=tag_view(replacement),
+            )
+    if payload.migrate_references and replacement is None:
+        raise _fail(422, "replacement_required", "迁移引用时必须提供替代标签")
+
+    summary_before = reference_summary(session, ctx.org_id, tag.id)
+    now = _now()
+    tag.status = "deprecated"
+    tag.deprecated_at = now
+    tag.deprecated_by = ctx.actor_id
+    tag.deprecation_reason = payload.reason
+    tag.replacement_id = payload.replacement_id
+    tag.updated_at = now
+    migration: dict[str, Any] = {
+        "requested": bool(payload.migrate_references),
+        "replacement_id": str(payload.replacement_id) if payload.replacement_id else None,
+        "moved": 0,
+        "merged": 0,
+    }
+    if payload.migrate_references and replacement is not None:
+        migration.update(_move_references(session, ctx.org_id, tag.id, replacement.id))
+    session.commit()
+    session.refresh(tag)
+    return {
+        "tag": tag_view(tag),
+        "reference_summary_before": summary_before,
+        "migration": migration,
+        "migrated_references": migration["moved"] + migration["merged"],
+    }
+
+
+def migrate_references(
+    session: Session,
+    ctx: RequestContext,
+    tag_id: uuid.UUID,
+    replacement_id: uuid.UUID,
+) -> dict[str, Any]:
+    """已停用标签的一键引用迁移。"""
+
+    tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
+    if tag.status != "deprecated":
+        raise _fail(409, "tag_not_deprecated", "只有已停用的标签才能迁移引用")
+    if replacement_id == tag.id:
+        raise _fail(422, "replacement_is_self", "替代标签不能是标签自身")
+    replacement = get_tag(session, ctx.org_id, replacement_id)
+    if replacement.status != "active":
+        raise _fail(
+            422,
+            "replacement_not_active",
+            "替代标签必须处于启用状态",
+            replacement=tag_view(replacement),
+        )
+    result = _move_references(session, ctx.org_id, tag.id, replacement.id)
+    tag.replacement_id = replacement.id
+    tag.updated_at = _now()
+    session.commit()
+    session.refresh(tag)
+    return {
+        "tag": tag_view(tag),
+        "replacement": tag_view(replacement),
+        "migration": {
+            "moved": result["moved"],
+            "merged": result["merged"],
+            "migrated_references": result["moved"] + result["merged"],
+        },
+    }
+
+
+def object_view(session: Session, obj: TaggedObject) -> dict[str, Any]:
+    """对象详情：标签带 deprecated 标记，引用行保持原样。"""
+
+    rows = session.execute(
+        select(TagReference, Tag)
+        .join(Tag, Tag.id == TagReference.tag_id)
+        .where(
+            TagReference.org_id == obj.org_id,
+            TagReference.object_type == obj.object_type,
+            TagReference.object_id == obj.id,
+            TagReference.deleted_at.is_(None),
+        )
+        .order_by(Tag.name)
+    ).all()
+    tags: list[dict[str, Any]] = []
+    for reference, tag in rows:
+        view = tag_view(tag)
+        view["reference_id"] = str(reference.id)
+        tags.append(view)
+    deprecated_count = len([item for item in tags if item["deprecated"]])
+    return {
+        "id": str(obj.id),
+        "org_id": str(obj.org_id),
+        "site_id": str(obj.site_id) if obj.site_id else None,
+        "object_type": obj.object_type,
+        "title": obj.title,
+        "created_at": _iso(obj.created_at),
+        "updated_at": _iso(obj.updated_at),
+        "tags": tags,
+        "tag_count": len(tags),
+        "deprecated_tag_count": deprecated_count,
+    }
+
+
+def create_tagged_object(
+    session: Session,
+    ctx: RequestContext,
+    payload: ObjectCreate,
+) -> dict[str, Any]:
+    """新建对象并绑定标签；任一标签已停用则整体拒绝。"""
+
+    tag_ids = list(dict.fromkeys(payload.tag_ids))
+    tags: list[Tag] = []
+    if tag_ids:
+        tags = list(
+            session.execute(
+                select(Tag)
+                .where(
+                    Tag.id.in_(tag_ids),
+                    Tag.org_id == ctx.org_id,
+                    Tag.deleted_at.is_(None),
+                )
+                .order_by(Tag.id)
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+        found = {tag.id for tag in tags}
+        missing = [str(tag_id) for tag_id in tag_ids if tag_id not in found]
+        if missing:
+            raise _fail(422, "unknown_tag", "标签不存在或不属于当前组织", tag_ids=missing)
+        deprecated = [tag for tag in tags if tag.status != "active"]
+        if deprecated:
+            raise _fail(
+                422,
+                "tag_deprecated",
+                "已停用标签不能被新对象选用",
+                tags=[tag_view(tag) for tag in deprecated],
+            )
+    obj = TaggedObject(
+        id=uuid.uuid4(),
+        org_id=ctx.org_id,
+        site_id=ctx.site_id,
+        object_type=payload.object_type,
+        title=payload.title,
+        created_by=ctx.actor_id,
+    )
+    session.add(obj)
+    session.flush()
+    for tag in tags:
+        session.add(
+            TagReference(
+                id=uuid.uuid4(),
+                org_id=ctx.org_id,
+                site_id=ctx.site_id,
+                tag_id=tag.id,
+                object_type=payload.object_type,
+                object_id=obj.id,
+                created_by=ctx.actor_id,
+            )
+        )
+    session.commit()
+    session.refresh(obj)
+    return object_view(session, obj)
+
+
+def get_tagged_object(session: Session, org_id: uuid.UUID, object_id: uuid.UUID) -> dict[str, Any]:
+    obj = session.execute(
+        select(TaggedObject).where(
+            TaggedObject.id == object_id,
+            TaggedObject.org_id == org_id,
+            TaggedObject.deleted_at.is_(None),
+        )
+    ).scalar_one_or_none()
+    if obj is None:
+        raise _fail(404, "object_not_found", "对象不存在或已删除", object_id=str(object_id))
+    return object_view(session, obj)
+
+
+def list_objects(
+    session: Session,
+    org_id: uuid.UUID,
+    *,
+    object_type: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    stmt = select(TaggedObject).where(TaggedObject.org_id == org_id, TaggedObject.deleted_at.is_(None))
+    if object_type is not None:
+        stmt = stmt.where(TaggedObject.object_type == object_type)
+    stmt = stmt.order_by(TaggedObject.created_at.desc()).limit(limit)
+    items = [object_view(session, obj) for obj in session.execute(stmt).scalars().all()]
+    return {"items": items, "count": len(items)}
