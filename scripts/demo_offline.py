@@ -1,5 +1,9 @@
 #!/usr/bin/env python
-"""确定性离线演示：SQLite + TestClient 走完停用与显式迁移的 8 个关键步骤。"""
+"""确定性离线演示：SQLite + TestClient 走完停用与显式迁移的 8 个关键步骤。
+
+每一步都用 assert 校验期望的 200/400/409；400/409 是**被捕获后断言**的响应，
+不是未捕获异常。任何断言失败都会让脚本以非 0 退出。
+"""
 
 from __future__ import annotations
 

@@ -9,6 +9,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 DB_ENV_VARS = ("PGHOST", "DATABASE_URL", "PG16_HOST", "TAXONOMY_DATABASE_URL")
+# 测试进程必须显式声明非生产环境，否则 app.main 会按生产默认要求网关密钥。
+os.environ.setdefault("APP_ENV", "test")
 # 在导入 app.* 之前记录用户是否真的配置了数据库；离线用例不应要求任何环境变量，
 # 但 app.config 在导入期就会校验 libpq 变量，因此这里只在未配置时写入占位值。
 # 占位值不指向任何可达主机，不携带口令，也不会被需要 PostgreSQL 的用例使用。

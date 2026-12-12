@@ -10,6 +10,7 @@ from typing import Iterator
 
 # app.config 在导入时读取数据库地址；离线模式给不可达占位值，避免误连真实库。
 for _name, _value in {
+    "APP_ENV": "test",
     "PGHOST": "offline.invalid",
     "PGPORT": "5432",
     "PGUSER": "offline",

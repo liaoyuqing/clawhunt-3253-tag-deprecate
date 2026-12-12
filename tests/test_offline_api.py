@@ -1,8 +1,8 @@
 """离线 API 测试：SQLite in-memory + FastAPI TestClient，无需 PostgreSQL 即可验证 AC1/AC2/AC3。
 
 与真实 PostgreSQL 测试的分工：
-- 本文件覆盖接口行为（409/422 分支、默认迁移与显式关闭、引用保留、迁移合并去重、
-  事务回滚、org 头校验、FOR UPDATE 编译断言）；
+- 本文件覆盖接口行为（409/422 分支、停用后引用零变更、显式迁移、合并去重、
+  事务回滚、org 头校验、FOR UPDATE 编译断言、网关 fail-closed 与签名）；
 - tests/test_ac*.py 在真实 PG16 上覆盖事务、行锁与真实部分唯一索引；
 - `NULLS NOT DISTINCT` 是 PostgreSQL 专有语义，SQLite 不支持：本文件把引用表的唯一索引显式
   重建为 SQLite 部分唯一索引（`WHERE deleted_at IS NULL`）来验证去重与历史行放行；PG 侧 DDL
@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
+import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +39,46 @@ from app.models import Base, Tag, TagReference, TaggedObject
 from tests.support import ACTOR, ORG_A, create_object, create_tag, deprecate, headers, migrate, ok
 
 pytestmark = pytest.mark.offline
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _import_app(overrides: dict[str, str | None]) -> subprocess.CompletedProcess[str]:
+    """在独立进程里 import app.main，避免失败污染本进程的模块缓存。"""
+
+    env = os.environ.copy()
+    for key in (
+        "DATABASE_URL",
+        "TAXONOMY_DATABASE_URL",
+        "PG16_HOST",
+        "PG16_PORT",
+        "PG16_USER",
+        "PG16_PASSWORD",
+        "PG16_DB",
+    ):
+        env.pop(key, None)
+    env.update(
+        {
+            "PGHOST": "offline.invalid",
+            "PGPORT": "5432",
+            "PGUSER": "offline",
+            "PGPASSWORD": "offline",
+            "PGDATABASE": "offline",
+        }
+    )
+    for key, value in overrides.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return subprocess.run(
+        [sys.executable, "-c", "import app.main; print('APP_IMPORT_OK')"],
+        cwd=PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
 
 
 def _sqlite_engine():
@@ -233,6 +277,25 @@ def test_parent_with_deprecated_children_can_be_deprecated(offline_client) -> No
         "endpoint": f"/api/taxonomy/tags/{parent['id']}/migrate-references",
     }
     assert payload["tag"]["status"] == "deprecated"
+    assert payload["children"] == [
+        {"id": child["id"], "name": child["name"], "status": "deprecated"}
+    ]
+
+
+def test_production_requires_gateway_secret() -> None:
+    """默认 production 且无 GATEWAY_HMAC_SECRET 时，import 应用即失败（fail-closed）。"""
+
+    result = _import_app({"APP_ENV": None, "GATEWAY_HMAC_SECRET": None})
+    assert result.returncode != 0, result.stdout
+    assert "GATEWAY_HMAC_SECRET required in production" in result.stderr
+
+
+def test_dev_without_secret_allows() -> None:
+    """显式 APP_ENV=dev 时才允许无密钥启动，供本地与离线测试使用。"""
+
+    result = _import_app({"APP_ENV": "dev", "GATEWAY_HMAC_SECRET": None})
+    assert result.returncode == 0, result.stderr
+    assert "APP_IMPORT_OK" in result.stdout
 
 
 def test_replacement_must_not_be_self(offline_client) -> None:

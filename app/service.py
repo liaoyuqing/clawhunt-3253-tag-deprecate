@@ -468,6 +468,10 @@ def deprecate_tag(
     session.refresh(tag)
     return {
         "tag": tag_view(tag),
+        "children": [
+            {"id": str(child.id), "name": child.name, "status": child.status}
+            for child in children
+        ],
         "references_retained": summary_before["total"],
         "replacement_id": str(tag.replacement_id) if tag.replacement_id else None,
         "migration": {
