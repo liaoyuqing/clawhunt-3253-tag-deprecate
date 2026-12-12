@@ -21,7 +21,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 
 租户上下文由请求头强制校验：`X-Org-Id` 必填，缺失返回 **400 `org_required`**，不是合法 UUID 返回 **400 `invalid_org`**；`X-Site-Id` / `X-Actor-Id` 可选，格式非法分别返回 400 `invalid_site` / `invalid_actor`。校验在依赖注入阶段完成，任何路由都不会在缺少租户的情况下进入业务逻辑；所有查询都带 `org_id` 条件，跨租户既不可见也不可选用（见 `app/context.py`）。
 
-服务默认 `APP_ENV=production`，此时 `GATEWAY_HMAC_SECRET` 必填，缺失会在 import/启动阶段直接失败（fail-closed）。配置后，`deprecate` / `migrate-references` / `objects` 三个写接口额外要求 `X-Gateway-Ts`（Unix 秒）与 `X-Gateway-Signature = HMAC-SHA256(secret, f"{org_id}:{actor_id}:{ts}")`，偏差超过 300 秒返回 **401 `gateway_signature_expired`**，缺失或签名不符返回 **401 `gateway_signature_invalid`**；只有显式 `APP_ENV=dev`/`test` 才允许无密钥启动。
+服务默认 `APP_ENV=production`，此时 `GATEWAY_HMAC_SECRET` 必填，缺失会在 import/启动阶段直接失败（fail-closed）。配置后，`deprecate` / `migrate-references` / `objects` / `references` 四个写接口额外要求 `X-Gateway-Ts`（Unix 秒）与 `X-Gateway-Signature = HMAC-SHA256(secret, f"{org_id}:{actor_id}:{ts}")`，偏差超过 300 秒返回 **401 `gateway_signature_expired`**，缺失或签名不符返回 **401 `gateway_signature_invalid`**；只有显式 `APP_ENV=dev`/`test` 才允许无密钥启动。
 
 ## 关键语义
 
