@@ -17,6 +17,66 @@ from app.schemas import DeprecateRequest, ObjectCreate, TagCreate
 
 MAX_REFERENCES_IN_STATS = 20
 
+# 错误码 -> HTTP 状态：路由与纯逻辑共用，离线自检直接断言这张表。
+ERROR_STATUS: dict[str, int] = {
+    "org_required": 400,
+    "invalid_org": 400,
+    "invalid_site": 400,
+    "invalid_actor": 400,
+    "tag_not_found": 404,
+    "object_not_found": 404,
+    "tag_already_deprecated": 409,
+    "has_active_children": 409,
+    "tag_not_deprecated": 409,
+    "parent_deprecated": 409,
+    "duplicate_tag_name": 409,
+    "tag_deprecated": 422,
+    "unknown_tag": 422,
+    "replacement_is_self": 422,
+    "replacement_not_active": 422,
+    "replacement_required": 422,
+}
+
+MESSAGES: dict[str, str] = {
+    "tag_already_deprecated": "标签已停用",
+    "has_active_children": "存在未停用的子标签，请先处理子标签",
+    "replacement_is_self": "替代标签不能是标签自身",
+    "replacement_not_active": "替代标签必须处于启用状态",
+    "replacement_required": "迁移引用时必须提供替代标签",
+}
+
+
+def evaluate_deprecation(
+    *,
+    tag_status: str,
+    has_active_children: bool,
+    replacement_id: uuid.UUID | None,
+    tag_id: uuid.UUID,
+    migrate_references: bool,
+) -> str | None:
+    """纯函数：停用前不依赖数据库的校验顺序，返回错误码（None 表示继续）。"""
+
+    if tag_status == "deprecated":
+        return "tag_already_deprecated"
+    if has_active_children:
+        return "has_active_children"
+    if replacement_id is not None:
+        if replacement_id == tag_id:
+            return "replacement_is_self"
+    if migrate_references and replacement_id is None:
+        return "replacement_required"
+    return None
+
+
+def evaluate_replacement(*, replacement_status: str | None) -> str | None:
+    """纯函数：替代标签状态校验；未指定替代标签时直接通过。"""
+
+    if replacement_status is None:
+        return None
+    if replacement_status != "active":
+        return "replacement_not_active"
+    return None
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -268,36 +328,43 @@ def deprecate_tag(
     """停用标签：先查子标签阻断项，再落停用标记，可选迁移引用。"""
 
     tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
-    if tag.status == "deprecated":
-        raise _fail(
-            409,
-            "tag_already_deprecated",
-            "标签已停用",
-            deprecated_at=_iso(tag.deprecated_at),
-        )
     children = _children(session, ctx.org_id, tag_id)
     active_children = [child for child in children if child.status == "active"]
-    if active_children:
+    code = evaluate_deprecation(
+        tag_status=tag.status,
+        has_active_children=bool(active_children),
+        replacement_id=payload.replacement_id,
+        tag_id=tag.id,
+        migrate_references=payload.migrate_references,
+    )
+    if code == "tag_already_deprecated":
         raise _fail(
-            409,
-            "has_active_children",
-            "存在未停用的子标签，请先处理子标签",
+            ERROR_STATUS[code],
+            code,
+            MESSAGES[code],
+            deprecated_at=_iso(tag.deprecated_at),
+        )
+    if code == "has_active_children":
+        raise _fail(
+            ERROR_STATUS[code],
+            code,
+            MESSAGES[code],
             children=[tag_view(child) for child in active_children],
         )
+    if code is not None:
+        raise _fail(ERROR_STATUS[code], code, MESSAGES[code])
+
     replacement: Tag | None = None
     if payload.replacement_id is not None:
-        if payload.replacement_id == tag.id:
-            raise _fail(422, "replacement_is_self", "替代标签不能是标签自身")
         replacement = get_tag(session, ctx.org_id, payload.replacement_id)
-        if replacement.status != "active":
+        replacement_code = evaluate_replacement(replacement_status=replacement.status)
+        if replacement_code is not None:
             raise _fail(
-                422,
-                "replacement_not_active",
-                "替代标签必须处于启用状态",
+                ERROR_STATUS[replacement_code],
+                replacement_code,
+                MESSAGES[replacement_code],
                 replacement=tag_view(replacement),
             )
-    if payload.migrate_references and replacement is None:
-        raise _fail(422, "replacement_required", "迁移引用时必须提供替代标签")
 
     summary_before = reference_summary(session, ctx.org_id, tag.id)
     now = _now()

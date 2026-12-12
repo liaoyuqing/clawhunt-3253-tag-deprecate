@@ -97,7 +97,17 @@ def test_healthz_reports_database(client):
 
 def test_missing_org_header_is_rejected(client):
     response = client.get("/api/taxonomy/tags?status=active")
-    assert response.status_code == 422
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "org_required"
+
+
+def test_invalid_org_header_is_rejected(client):
+    response = client.get(
+        "/api/taxonomy/tags?status=active",
+        headers={"X-Org-Id": "not-a-uuid"},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "invalid_org"
 
 
 def test_unknown_object_returns_404(client):

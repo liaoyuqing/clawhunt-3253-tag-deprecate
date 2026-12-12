@@ -1,4 +1,4 @@
-# 生成 evidence/ 下的原始输出；需要 PG16_* 环境变量（见 README）。
+# 生成 evidence/ 下的原始输出；需要标准 libpq 环境变量 PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE（见 README）。
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -30,4 +30,5 @@ Invoke-Evidence '04-coverage' @('-m', 'pytest', '-q', '--cov=app', '--cov-report
 Invoke-Evidence '05-ac-states' @('scripts/ac_report.py')
 $env:TAXONOMY_DEPS_VENV = if (Test-Path (Join-Path $root ".venv")) { (Get-Item (Join-Path $root ".venv")).Target -join '' } else { '' }
 Invoke-Evidence '06-sanitize-paths' @('scripts/sanitize_evidence.py')
+Invoke-Evidence '07-offline-selfcheck' @('scripts/selfcheck_offline.py')
 Write-Host 'ALL EVIDENCE COMMANDS PASSED'

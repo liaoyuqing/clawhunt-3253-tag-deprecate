@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -34,6 +34,30 @@ class Tag(TimestampMixin, Base):
     """标签树节点；status 只有 active / deprecated 两态。"""
 
     __tablename__ = "taxonomy_tags"
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'deprecated')", name="ck_taxonomy_tags_status"),
+        CheckConstraint(
+            "(status = 'active' AND deprecated_at IS NULL) OR "
+            "(status = 'deprecated' AND deprecated_at IS NOT NULL)",
+            name="ck_taxonomy_tags_deprecation_state",
+        ),
+        CheckConstraint(
+            "replacement_id IS NULL OR replacement_id <> id",
+            name="ck_taxonomy_tags_replacement_not_self",
+        ),
+        Index(
+            "uq_taxonomy_tags_org_parent_name",
+            "org_id",
+            "parent_id",
+            "name",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+            postgresql_nulls_not_distinct=True,
+        ),
+        Index("ix_taxonomy_tags_org_status", "org_id", "status", "deleted_at"),
+        Index("ix_taxonomy_tags_org_parent", "org_id", "parent_id"),
+        Index("ix_taxonomy_tags_org_replacement", "org_id", "replacement_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
@@ -69,6 +93,24 @@ class TagReference(TimestampMixin, Base):
     """标签被对象引用的多态关联表；停用不影响既有行。"""
 
     __tablename__ = "taxonomy_tag_references"
+    __table_args__ = (
+        Index(
+            "uq_tag_references_active",
+            "tag_id",
+            "object_type",
+            "object_id",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        Index("ix_tag_references_org_tag", "org_id", "tag_id", "deleted_at"),
+        Index(
+            "ix_tag_references_org_object",
+            "org_id",
+            "object_type",
+            "object_id",
+            "deleted_at",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)

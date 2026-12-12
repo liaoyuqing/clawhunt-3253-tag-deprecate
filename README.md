@@ -2,7 +2,7 @@
 
 FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块：标签停用、停用前引用统计、停用后新对象选用拦截、既有引用保留并标记 deprecated、引用一键迁移、子标签冲突保护。
 
-> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：一次提交包含建表迁移、领域服务、HTTP 路由、37 条测试与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
+> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：一次提交包含建表迁移、领域服务、HTTP 路由、38 条测试与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
 
 ## 接口
 
@@ -18,7 +18,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 | GET | `/api/taxonomy/objects/{id}` | 对象详情；既有引用保留并带 `deprecated: true` |
 | GET | `/healthz` | 存活与数据库探针 |
 
-租户上下文由请求头注入：`X-Org-Id`（必填）、`X-Site-Id`、`X-Actor-Id`（可选）。所有查询都带 `org_id` 条件，跨租户不可见。
+租户上下文由请求头强制校验：`X-Org-Id` 必填，缺失返回 **400 `org_required`**，不是合法 UUID 返回 **400 `invalid_org`**；`X-Site-Id` / `X-Actor-Id` 可选，格式非法分别返回 400 `invalid_site` / `invalid_actor`。校验在依赖注入阶段完成，任何路由都不会在缺少租户的情况下进入业务逻辑；所有查询都带 `org_id` 条件，跨租户既不可见也不可选用（见 `app/context.py`）。
 
 ## 关键语义
 
@@ -32,6 +32,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 - Python 3.11+
 - PostgreSQL **16**（真实实例；测试不使用 sqlite / fakeredis）
 - 独立 schema，默认 `taxonomy_3253`；所有对象都建在该 schema 内，不污染 `public`
+- 数据库连接使用标准 libpq 环境变量（`PGHOST` / `PGPORT` / `PGUSER` / `PGPASSWORD` / `PGDATABASE`），或整体覆盖 `DATABASE_URL`
 
 ## 安装
 
@@ -47,18 +48,21 @@ python -m venv .venv
 
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
-| `PG16_HOST` | 数据库主机 | 必填 |
-| `PG16_PORT` | 端口 | `5432` |
-| `PG16_USER` | 用户 | 必填 |
-| `PG16_PASSWORD` | 口令 | 必填 |
-| `PG16_DB` | 库名 | 必填 |
-| `PG16_SCHEMA` | schema | `taxonomy_3253` |
+| `PGHOST` | 数据库主机 | 必填 |
+| `PGPORT` | 端口 | 必填 |
+| `PGUSER` | 用户 | 必填 |
+| `PGPASSWORD` | 口令 | 必填 |
+| `PGDATABASE` | 库名 | 必填 |
+| `DATABASE_URL` | 完整连接串，设置后覆盖上面五项 | 空 |
+| `TAXONOMY_SCHEMA` | schema | `taxonomy_3253` |
+
+`PG16_HOST` / `PG16_PORT` / `PG16_USER` / `PG16_PASSWORD` / `PG16_DB` / `PG16_SCHEMA` 仅作**向后兼容别名**：标准 libpq 变量优先，别名在对应标准变量缺失时才会被读取。
 
 示例（口令换成自己的，勿提交）：
 
 ```bash
-export PG16_HOST=db.example.internal PG16_PORT=5432 PG16_USER=postgres \
-       PG16_PASSWORD=*** PG16_DB=taxonomy_demo PG16_SCHEMA=taxonomy_3253
+export PGHOST=db.example.internal PGPORT=5432 PGUSER=postgres \
+       PGPASSWORD=*** PGDATABASE=taxonomy_demo TAXONOMY_SCHEMA=taxonomy_3253
 ```
 
 ## 建表与验证
@@ -66,9 +70,10 @@ export PG16_HOST=db.example.internal PG16_PORT=5432 PG16_USER=postgres \
 ```bash
 python scripts/db_version.py            # 打印库/schema/服务端版本/表清单
 python -m alembic upgrade head          # 建表（schema 内 alembic_version 独立）
-python -m pytest -v                     # 37 条测试，真实 PG16
+python -m pytest -v                     # 38 条测试，真实 PG16
 python -m pytest -q --cov=app --cov-report=term-missing
 python scripts/ac_report.py             # 逐条 AC 检查表，写 docs/checks/ac-states.log
+python scripts/selfcheck_offline.py     # 离线自检：不连数据库，SELFCHECK 12/12 PASS
 ```
 
 PowerShell 一键复跑全部证据（输出写入 `evidence/`，每份末尾带 `EXIT_CODE=`）：
@@ -84,7 +89,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_evidence.ps1
 ```text
 app/                 FastAPI 应用：config / db / models / schemas / context / service / api / main
 alembic/             迁移环境与 0001 版本（三张表 + 约束 + 部分唯一索引）
-tests/               37 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验与租户隔离
+tests/               38 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验与租户隔离
 scripts/             版本探针、schema 重建、AC 检查表、证据生成、日志路径归一
 evidence/            真实运行原始输出（命令 + 输出 + EXIT_CODE），本地绝对路径已归一为 <repo> / <venv>
 docs/checks/         AC 状态检查表
@@ -99,7 +104,7 @@ docs/checks/         AC 状态检查表
 | AC3 有未处理子标签返回 409 | `app/service.py: deprecate_tag` | `tests/test_ac3_children_guard.py`（7 条） |
 | 引用一键迁移 | `app/service.py: _move_references / migrate_references` | `tests/test_migration.py`（5 条） |
 
-`evidence/03-pytest.log` 为 37 passed 的原始输出，`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出。
+`evidence/03-pytest.log` 为 38 passed 的原始输出，`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 12/12 PASS。
 
 ## 说明
 
