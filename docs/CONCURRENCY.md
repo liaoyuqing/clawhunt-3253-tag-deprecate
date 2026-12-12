@@ -2,9 +2,9 @@
 
 ## 锁顺序
 
-- `deprecate_tag`：先对父标签行 `SELECT ... FOR UPDATE`，再对直接子标签行 `FOR UPDATE`；两者都在同一事务内。
+- `deprecate_tag`：先对父标签行 `SELECT ... FOR UPDATE`，再对直接子标签行 `FOR UPDATE`；两者都在同一事务内。若同请求 `migrate_references=true`，迁移也在该事务内完成。
 - 子标签查询按 `ORDER BY sort_order, name` 固定顺序（`app/service.py` 的 `_children`）。不是按 id，但同一父标签的所有停用请求都先争同一父行，因此子行拿到锁的顺序不会造成交叉等待。
-- `migrate_references`：先锁源标签行，再读替代标签；同一标签的停用/迁移入口都走 `_lock_timeout_guard`。
+- `migrate_references`（补迁/重试）：先锁源标签行，再读替代标签；同一标签的停用/迁移入口都走 `_lock_timeout_guard`。
 - 新建对象选标签（`create_tagged_object`）与引用绑定（`create_tag_reference`）都走 `assert_tags_selectable`：`tag_ids` 按 `id` 排序后一次性 `FOR UPDATE`，与停用路径的父行锁不构成反向顺序。
 
 ## 唯一部分索引：最终防线
@@ -24,7 +24,7 @@
 ## 批量迁移
 
 - `_move_references` 先读源标签 active 引用和目标标签自然键集合；命中目标自然键的源行完全不动、只计入 merged，其余改挂 `tag_id`（moved）。
-- 每 500 条一批 `UPDATE ... WHERE id IN (...)`，避免单条 SQL 参数过多；所有批次与标签 `replacement_id` 更新在同一事务，任一步异常整体回滚。迁移是停用之后的独立请求，停用本身不触碰引用行。
+- 每 500 条一批 `UPDATE ... WHERE id IN (...)`，避免单条 SQL 参数过多；所有批次与标签 `replacement_id` 更新在同一事务，任一步异常整体回滚。迁移可随停用同请求执行（`migrate_references=true`），也可停用后调用 `migrate-references` 补迁；默认停用本身不触碰引用行。
 - 两处 `UPDATE` 都带 `.execution_options(synchronize_session=False)`：不同步 ORM identity map，避免大批量对象失效与额外 SELECT；调用方 commit 后再 `refresh` 标签。
 - 判重键固定为 `(object_type, object_id)` 自然键；引用行 id 只用于 UPDATE 定位，不参与判重，merged 不产生任何写操作。
 

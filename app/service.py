@@ -413,11 +413,12 @@ def deprecate_tag(
     tag_id: uuid.UUID,
     payload: DeprecateRequest,
 ) -> dict[str, Any]:
-    """停用标签：先查子标签阻断项，再落停用标记；引用行一律保持原样。
+    """停用标签：默认只写停用标记，引用行保持原样；可选同请求迁移。
 
-    ``replacement_id`` 只作为“建议替代标签”记录，不在这里迁移引用。迁移必须由
-    调用方显式请求 ``POST /tags/{id}/migrate-references``；停用响应返回
-    ``references_retained`` 与 ``migration.endpoint`` 供前端引导。
+    ``migrate_references=false``（默认）时 ``replacement_id`` 只作为建议记录，引用行
+    零变更，响应返回 ``references_retained`` 与迁移端点。为 true 时必须提供
+    ``replacement_id``，在同一事务内先停用、再调用 ``_move_references``；响应
+    ``migration`` 带 moved/merged/migrated_references，缺替代标签返回 400。
 
     并发正确性：本函数在单个事务里先对标签行与直接子标签行都取 FOR UPDATE。外键
     ``parent_id -> taxonomy_tags.id`` 的插入检查会对父行取 FOR KEY SHARE，与父行的
@@ -454,6 +455,9 @@ def deprecate_tag(
     if code is not None:
         raise _fail(ERROR_STATUS[code], code, MESSAGES[code])
 
+    if payload.migrate_references and payload.replacement_id is None:
+        raise _fail(400, "replacement_required", MESSAGES["replacement_required"])
+
     replacement: Tag | None = None
     if payload.replacement_id is not None:
         replacement = get_tag(session, ctx.org_id, payload.replacement_id)
@@ -474,6 +478,23 @@ def deprecate_tag(
     tag.deprecation_reason = payload.reason
     tag.replacement_id = payload.replacement_id
     tag.updated_at = now
+
+    migration: dict[str, Any] = {
+        "required": True,
+        "endpoint": f"/api/taxonomy/tags/{tag.id}/migrate-references",
+    }
+    references_retained = summary_before["total"]
+    if payload.migrate_references:
+        assert replacement is not None
+        result = _move_references(session, ctx.org_id, tag.id, replacement.id)
+        migration = {
+            "moved": result["moved"],
+            "merged": result["merged"],
+            "migrated_references": result["moved"] + result["merged"],
+        }
+        # 合并行仍物理挂在旧标签，但语义上已并入目标；保留数即 merged。
+        references_retained = result["merged"]
+
     session.commit()
     session.refresh(tag)
     return {
@@ -482,12 +503,9 @@ def deprecate_tag(
             {"id": str(child.id), "name": child.name, "status": child.status}
             for child in children
         ],
-        "references_retained": summary_before["total"],
+        "references_retained": references_retained,
         "replacement_id": str(tag.replacement_id) if tag.replacement_id else None,
-        "migration": {
-            "required": True,
-            "endpoint": f"/api/taxonomy/tags/{tag.id}/migrate-references",
-        },
+        "migration": migration,
     }
 
 
