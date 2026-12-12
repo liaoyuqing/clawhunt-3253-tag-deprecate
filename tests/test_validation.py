@@ -36,11 +36,16 @@ def test_second_deprecation_returns_409(client):
 
 def test_migration_requires_replacement_id(client):
     tag = create_tag(client, "待停用标签")
-    response = deprecate(client, tag["id"], migrate=True)
+    ok(deprecate(client, tag["id"]))
+    response = client.post(
+        f"/api/taxonomy/tags/{tag['id']}/migrate-references",
+        json={},
+        headers=headers(),
+    )
     assert response.status_code == 400
     assert response.json()["detail"]["code"] == "replacement_required"
     detail = ok(client.get(f"/api/taxonomy/tags/{tag['id']}", headers=headers()))
-    assert detail["tag"]["status"] == "active"
+    assert detail["tag"]["status"] == "deprecated"
 
 
 def test_replacement_cannot_be_self(client):

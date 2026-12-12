@@ -32,7 +32,7 @@ from sqlalchemy.schema import DefaultClause
 from app.db import get_session
 from app.main import app
 from app.models import Base, Tag, TagReference, TaggedObject
-from tests.support import ACTOR, ORG_A, create_object, create_tag, deprecate, headers, migrate
+from tests.support import ACTOR, ORG_A, create_object, create_tag, deprecate, headers, migrate, ok
 
 pytestmark = pytest.mark.offline
 
@@ -117,6 +117,16 @@ def _merged_rows(session_factory, tag_id: str) -> int:
         )
 
 
+def _force_deprecated(session_factory, tag_id: str) -> None:
+    """测试专用：绕过服务直接改标签状态，用于构造迁移时的 active 子标签场景。"""
+
+    with session_factory() as session:
+        tag = session.get(Tag, uuid.UUID(tag_id))
+        tag.status = "deprecated"
+        tag.deprecated_at = datetime.now(timezone.utc)
+        session.commit()
+
+
 def _gateway_headers(
     secret: str,
     *,
@@ -152,15 +162,22 @@ def test_ac1_new_object_rejects_deprecated_tag(offline_client) -> None:
     assert _rows(sessions, TagReference) == 0
 
 
-def test_ac2_existing_reference_kept_and_marked_deprecated(offline_client) -> None:
-    """AC2：已有引用保留；对象详情里的标签带 deprecated=true。"""
+def test_deprecate_keeps_references(offline_client) -> None:
+    """AC2：停用只改标签行，引用行与 tag_id 零变更；对象详情标 deprecated。"""
 
     client, sessions = offline_client
     tag = create_tag(client, "已有引用")
     created = create_object(client, "已打标对象", [tag["id"]])
     assert created.status_code == 201, created.text
 
-    assert deprecate(client, tag["id"]).status_code == 200
+    response = deprecate(client, tag["id"])
+    assert response.status_code == 200, response.text
+    assert response.json()["references_retained"] == 1
+    assert response.json()["migration"]["required"] is True
+    assert response.json()["migration"]["endpoint"].endswith(
+        f"/tags/{tag['id']}/migrate-references"
+    )
+    assert response.json()["replacement_id"] is None
 
     detail = client.get(
         f"/api/taxonomy/objects/{created.json()['id']}", headers=headers()
@@ -171,6 +188,14 @@ def test_ac2_existing_reference_kept_and_marked_deprecated(offline_client) -> No
     assert detail["tags"][0]["status"] == "deprecated"
     assert detail["tags"][0]["deprecated"] is True
     assert _rows(sessions, TagReference) == 1
+    with sessions() as session:
+        row = session.execute(
+            select(TagReference.tag_id).where(
+                TagReference.object_id == uuid.UUID(created.json()["id"]),
+                TagReference.deleted_at.is_(None),
+            )
+        ).scalar_one()
+    assert str(row) == tag["id"]
 
 
 def test_ac3_active_child_blocks_deprecation(offline_client) -> None:
@@ -202,7 +227,11 @@ def test_parent_with_deprecated_children_can_be_deprecated(offline_client) -> No
     response = deprecate(client, parent["id"])
     assert response.status_code == 200, response.text
     payload = response.json()
-    assert payload["migration"]["moved"] == 0
+    assert payload["references_retained"] == 0
+    assert payload["migration"] == {
+        "required": True,
+        "endpoint": f"/api/taxonomy/tags/{parent['id']}/migrate-references",
+    }
     assert payload["tag"]["status"] == "deprecated"
 
 
@@ -235,8 +264,8 @@ def test_invalid_org_header_is_rejected_offline(offline_client) -> None:
     assert response.json()["detail"]["code"] == "invalid_org"
 
 
-def test_migration_merges_duplicate_reference(offline_client) -> None:
-    """迁移去重：目标标签已引用同一对象时，源引用软删（merged），不产生第二条 active 引用。"""
+def test_migrate_duplicate_merges(offline_client) -> None:
+    """显式迁移去重：目标已引用同一对象时，源引用软删（merged=1）。"""
 
     client, sessions = offline_client
     keep = create_tag(client, "保留标签")
@@ -246,18 +275,13 @@ def test_migration_merges_duplicate_reference(offline_client) -> None:
     object_id = created.json()["id"]
     assert _active_refs(sessions, object_id) == 2
 
-    response = deprecate(
-        client, retire["id"], replacement_id=keep["id"], migrate=True
-    )
+    assert deprecate(client, retire["id"], replacement_id=keep["id"]).status_code == 200
+    response = migrate(client, retire["id"], keep["id"])
     assert response.status_code == 200, response.text
     payload = response.json()
-    assert payload["migration"] == {
-        "requested": True,
-        "replacement_id": keep["id"],
-        "moved": 0,
-        "merged": 1,
-    }
-    assert payload["migrated_references"] == 1
+    assert payload["migration"]["moved"] == 0
+    assert payload["migration"]["merged"] == 1
+    assert payload["migration"]["migrated_references"] == 1
     assert _active_refs(sessions, object_id) == 1
     assert _merged_rows(sessions, retire["id"]) == 1
 
@@ -304,8 +328,8 @@ def test_reference_unique_index_is_partial(offline_client) -> None:
     assert _rows(sessions, TagReference) == 2
 
 
-def test_failed_migration_rolls_back_deprecation(offline_client, monkeypatch) -> None:
-    """停用与迁移同事务：迁移抛异常时标签仍 active、引用不变、无 merged 记录。"""
+def test_failed_migration_rolls_back_migration(offline_client, monkeypatch) -> None:
+    """迁移独立事务：迁移抛异常时标签保持 deprecated、引用不变、无 merged 记录。"""
 
     import app.service as service
 
@@ -316,25 +340,27 @@ def test_failed_migration_rolls_back_deprecation(offline_client, monkeypatch) ->
     assert created.status_code == 201, created.text
     object_id = created.json()["id"]
 
+    assert deprecate(client, retire["id"]).status_code == 200
+
     def boom(*args, **kwargs):
         raise RuntimeError("forced migration failure")
 
     monkeypatch.setattr(service, "_move_references", boom)
     with pytest.raises(RuntimeError):
-        deprecate(client, retire["id"], replacement_id=keep["id"], migrate=True)
+        migrate(client, retire["id"], keep["id"])
 
     detail = client.get(
         f"/api/taxonomy/tags/{retire['id']}", headers=headers()
     ).json()["tag"]
-    assert detail["status"] == "active"
-    assert detail["deprecated_at"] is None
+    assert detail["status"] == "deprecated"
+    assert detail["deprecated_at"] is not None
     assert detail["replacement_id"] is None
     assert _active_refs(sessions, object_id) == 1
     assert _merged_rows(sessions, retire["id"]) == 0
 
 
-def test_deprecate_migrates_by_default_when_replacement_given(offline_client) -> None:
-    """一键迁移：只传 reason + replacement_id（不传 flag）就应迁移，moved=1。"""
+def test_deprecate_with_replacement_keeps_references(offline_client) -> None:
+    """停用带 replacement_id 也只记录建议：原引用保留，迁移端点需显式调用。"""
 
     client, sessions = offline_client
     keep = create_tag(client, "默认迁移目标")
@@ -346,46 +372,11 @@ def test_deprecate_migrates_by_default_when_replacement_given(offline_client) ->
     response = deprecate(client, retire["id"], replacement_id=keep["id"])
     assert response.status_code == 200, response.text
     payload = response.json()
-    assert payload["migration"] == {
-        "requested": True,
-        "replacement_id": keep["id"],
-        "moved": 1,
-        "merged": 0,
-    }
-    assert payload["migrated_references"] == 1
+    assert payload["references_retained"] == 1
+    assert payload["replacement_id"] == keep["id"]
+    assert payload["migration"]["required"] is True
+    assert payload["migration"]["endpoint"].endswith("/migrate-references")
     assert payload["tag"]["status"] == "deprecated"
-    assert _active_refs(sessions, object_id) == 1
-    assert _merged_rows(sessions, retire["id"]) == 0
-    keep_stats = client.get(
-        f"/api/taxonomy/tags/{keep['id']}/references", headers=headers()
-    ).json()
-    assert keep_stats["total"] == 1
-    detail = client.get(f"/api/taxonomy/objects/{object_id}", headers=headers()).json()
-    assert [item["id"] for item in detail["tags"]] == [keep["id"]]
-
-
-def test_explicit_false_keeps_references_deprecated(offline_client) -> None:
-    """显式 migrate_references=false：只停用不迁移，原引用仍可读且标 deprecated。"""
-
-    client, sessions = offline_client
-    keep = create_tag(client, "关闭迁移目标")
-    retire = create_tag(client, "关闭迁移源")
-    created = create_object(client, "保留原引用对象", [retire["id"]])
-    assert created.status_code == 201, created.text
-    object_id = created.json()["id"]
-
-    response = deprecate(
-        client, retire["id"], replacement_id=keep["id"], migrate=False
-    )
-    assert response.status_code == 200, response.text
-    payload = response.json()
-    assert payload["migration"] == {
-        "requested": False,
-        "replacement_id": keep["id"],
-        "moved": 0,
-        "merged": 0,
-    }
-    assert payload["tag"]["replacement_id"] == keep["id"]
     assert _active_refs(sessions, object_id) == 1
     assert _merged_rows(sessions, retire["id"]) == 0
     keep_stats = client.get(
@@ -395,6 +386,83 @@ def test_explicit_false_keeps_references_deprecated(offline_client) -> None:
     detail = client.get(f"/api/taxonomy/objects/{object_id}", headers=headers()).json()
     assert [item["id"] for item in detail["tags"]] == [retire["id"]]
     assert detail["tags"][0]["deprecated"] is True
+
+
+def test_migrate_moves_references(offline_client) -> None:
+    """显式迁移接口：停用后调用，moved=1，原标签引用清零、目标标签接管。"""
+
+    client, sessions = offline_client
+    keep = create_tag(client, "关闭迁移目标")
+    retire = create_tag(client, "关闭迁移源")
+    created = create_object(client, "保留原引用对象", [retire["id"]])
+    assert created.status_code == 201, created.text
+    object_id = created.json()["id"]
+
+    assert deprecate(client, retire["id"]).status_code == 200
+    payload = ok(migrate(client, retire["id"], keep["id"]))
+    assert payload["migration"]["moved"] == 1
+    assert payload["migration"]["merged"] == 0
+    assert payload["migration"]["migrated_references"] == 1
+    assert payload["tag"]["replacement_id"] == keep["id"]
+    assert _active_refs(sessions, object_id) == 1
+    assert _merged_rows(sessions, retire["id"]) == 0
+    keep_stats = client.get(
+        f"/api/taxonomy/tags/{keep['id']}/references", headers=headers()
+    ).json()
+    assert keep_stats["total"] == 1
+    old_stats = client.get(
+        f"/api/taxonomy/tags/{retire['id']}/references", headers=headers()
+    ).json()
+    assert old_stats["total"] == 0
+    detail = client.get(f"/api/taxonomy/objects/{object_id}", headers=headers()).json()
+    assert [item["id"] for item in detail["tags"]] == [keep["id"]]
+
+
+def test_migrate_requires_deprecated(offline_client) -> None:
+    """显式迁移前标签必须已停用；仍 active 时返回 409 tag_not_deprecated。"""
+
+    client, _ = offline_client
+    active = create_tag(client, "仍在用标签")
+    keep = create_tag(client, "迁移目标标签")
+    response = migrate(client, active["id"], keep["id"])
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "tag_not_deprecated"
+    detail = client.get(f"/api/taxonomy/tags/{active['id']}", headers=headers()).json()
+    assert detail["tag"]["status"] == "active"
+
+
+def test_migrate_requires_replacement_id(offline_client) -> None:
+    """替代标签必填：只传空 JSON 返回 400 replacement_required，标签保持停用。"""
+
+    client, _ = offline_client
+    tag = create_tag(client, "缺少替代标签")
+    assert deprecate(client, tag["id"]).status_code == 200
+    response = client.post(
+        f"/api/taxonomy/tags/{tag['id']}/migrate-references",
+        json={},
+        headers=headers(),
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["code"] == "replacement_required"
+    detail = client.get(f"/api/taxonomy/tags/{tag['id']}", headers=headers()).json()
+    assert detail["tag"]["status"] == "deprecated"
+    assert detail["tag"]["replacement_id"] is None
+
+
+def test_migrate_active_children_returns_409(offline_client) -> None:
+    """迁移也保护子标签：存在 active 子标签时返回 409 has_active_children。"""
+
+    client, sessions = offline_client
+    parent = create_tag(client, "迁移父标签")
+    child = create_tag(client, "迁移子标签", parent_id=parent["id"])
+    keep = create_tag(client, "迁移目标标签")
+    _force_deprecated(sessions, parent["id"])
+
+    response = migrate(client, parent["id"], keep["id"])
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "has_active_children"
+    assert [item["id"] for item in detail["children"]] == [child["id"]]
 
 
 def test_natural_key_dedup_moves_one_and_merges_one(offline_client) -> None:
@@ -409,12 +477,13 @@ def test_natural_key_dedup_moves_one_and_merges_one(offline_client) -> None:
     assert only_old.status_code == 201, only_old.text
     both_id, only_old_id = both.json()["id"], only_old.json()["id"]
 
-    response = deprecate(client, retire["id"], replacement_id=keep["id"])
+    assert deprecate(client, retire["id"]).status_code == 200
+    response = migrate(client, retire["id"], keep["id"])
     assert response.status_code == 200, response.text
     migration = response.json()["migration"]
     assert migration["moved"] == 1
     assert migration["merged"] == 1
-    assert response.json()["migrated_references"] == 2
+    assert migration["migrated_references"] == 2
     assert _active_refs(sessions, both_id) == 1
     assert _active_refs(sessions, only_old_id) == 1
     assert _merged_rows(sessions, retire["id"]) == 1

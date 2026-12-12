@@ -38,14 +38,11 @@ def deprecate(
     *,
     reason: str = "归并到新标签",
     replacement_id: str | None = None,
-    migrate: bool | None = None,
     org: uuid.UUID = ORG_A,
 ) -> Response:
     payload: dict[str, Any] = {"reason": reason}
     if replacement_id is not None:
         payload["replacement_id"] = replacement_id
-    if migrate is not None:
-        payload["migrate_references"] = migrate
     return client.post(
         f"/api/taxonomy/tags/{tag_id}/deprecate", json=payload, headers=headers(org)
     )

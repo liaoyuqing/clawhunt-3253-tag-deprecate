@@ -69,7 +69,7 @@ def deprecate_tag(
     ctx: RequestContext = Depends(write_context),
     session: Session = Depends(get_session),
 ) -> dict:
-    """停用标签；有未停用子标签时返回 409；提供 replacement_id 时默认在同一次停用中迁移引用（显式 false 可关闭）。"""
+    """停用标签；有未停用子标签时返回 409；引用行保持原样，迁移需显式调用 migrate-references。"""
 
     return service.deprecate_tag(session, ctx, tag_id, payload)
 

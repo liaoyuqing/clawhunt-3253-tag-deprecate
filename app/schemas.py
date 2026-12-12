@@ -25,17 +25,10 @@ class TagCreate(BaseModel):
 
 
 class DeprecateRequest(BaseModel):
-    """停用标签；提供替代标签时默认在同一次停用里迁移引用。"""
+    """停用标签；replacement_id 仅记录建议替代标签，不触发引用迁移。"""
 
     reason: str = Field(min_length=1, max_length=500)
     replacement_id: uuid.UUID | None = None
-    migrate_references: bool = Field(
-        default=True,
-        description=(
-            "默认 true：提供 replacement_id 时在同一次停用中迁移引用；"
-            "显式 false 表示只停用、保留原有引用并标记 deprecated。"
-        ),
-    )
 
     @field_validator("reason")
     @classmethod
@@ -49,7 +42,10 @@ class DeprecateRequest(BaseModel):
 class MigrateReferencesRequest(BaseModel):
     """一键迁移引用。"""
 
-    replacement_id: uuid.UUID
+    replacement_id: uuid.UUID | None = Field(
+        default=None,
+        description="替代标签 id；缺失时服务端返回 400 replacement_required。",
+    )
 
 
 class ObjectCreate(BaseModel):

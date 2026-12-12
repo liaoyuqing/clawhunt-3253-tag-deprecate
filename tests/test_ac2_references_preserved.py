@@ -74,15 +74,16 @@ def test_reference_endpoint_marks_deprecated_after_deprecation(client):
     assert "tag_already_deprecated" in codes
 
 
-def test_deprecation_response_reports_counts_before(client):
+def test_deprecation_reports_retained_and_migration_endpoint(client):
     tag = create_tag(client, "商机标签")
     ok(create_object(client, "企业甲", [tag["id"]]), 201)
     ok(create_object(client, "企业乙", [tag["id"]]), 201)
     body = ok(deprecate(client, tag["id"]))
-    assert body["reference_summary_before"]["total"] == 2
-    assert body["migrated_references"] == 0
+    assert body["references_retained"] == 2
+    assert body["replacement_id"] is None
+    assert body["migration"]["required"] is True
+    assert body["migration"]["endpoint"].endswith("/migrate-references")
     assert body["tag"]["deprecated"] is True
-    assert body["migration"]["requested"] is False
 
 
 def test_deprecation_without_references_succeeds(client):
@@ -90,5 +91,5 @@ def test_deprecation_without_references_succeeds(client):
     stats = ok(client.get(f"/api/taxonomy/tags/{tag['id']}/references", headers=headers()))
     assert stats["total"] == 0
     body = ok(deprecate(client, tag["id"]))
-    assert body["reference_summary_before"]["total"] == 0
+    assert body["references_retained"] == 0
     assert body["tag"]["status"] == "deprecated"

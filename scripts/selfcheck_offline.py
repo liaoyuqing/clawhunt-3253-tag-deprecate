@@ -110,7 +110,6 @@ def branch_already_deprecated() -> None:
         has_active_children=False,
         replacement_id=None,
         tag_id=TAG,
-        migrate_references=False,
     )
     assert code == "tag_already_deprecated"
     assert ERROR_STATUS[code] == 409
@@ -123,7 +122,6 @@ def branch_active_children() -> None:
         has_active_children=True,
         replacement_id=None,
         tag_id=TAG,
-        migrate_references=False,
     )
     assert code == "has_active_children"
     assert ERROR_STATUS[code] == 409
@@ -136,7 +134,6 @@ def branch_self_replacement() -> None:
         has_active_children=False,
         replacement_id=TAG,
         tag_id=TAG,
-        migrate_references=False,
     )
     assert code == "replacement_is_self"
     assert ERROR_STATUS[code] == 422
@@ -158,7 +155,6 @@ def branch_proceed() -> None:
         has_active_children=False,
         replacement_id=OTHER,
         tag_id=TAG,
-        migrate_references=True,
     )
     assert code is None
     assert evaluate_replacement(replacement_status="active") is None

@@ -58,7 +58,6 @@ def evaluate_deprecation(
     has_active_children: bool,
     replacement_id: uuid.UUID | None,
     tag_id: uuid.UUID,
-    migrate_references: bool,
 ) -> str | None:
     """纯函数：停用前不依赖数据库的校验顺序，返回错误码（None 表示继续）。"""
 
@@ -69,8 +68,6 @@ def evaluate_deprecation(
     if replacement_id is not None:
         if replacement_id == tag_id:
             return "replacement_is_self"
-    if migrate_references and replacement_id is None:
-        return "replacement_required"
     return None
 
 
@@ -406,7 +403,11 @@ def deprecate_tag(
     tag_id: uuid.UUID,
     payload: DeprecateRequest,
 ) -> dict[str, Any]:
-    """停用标签：先查子标签阻断项，再落停用标记，默认一并迁移引用。
+    """停用标签：先查子标签阻断项，再落停用标记；引用行一律保持原样。
+
+    ``replacement_id`` 只作为“建议替代标签”记录，不在这里迁移引用。迁移必须由
+    调用方显式请求 ``POST /tags/{id}/migrate-references``；停用响应返回
+    ``references_retained`` 与 ``migration.endpoint`` 供前端引导。
 
     并发正确性：本函数在单个事务里先对标签行与直接子标签行都取 FOR UPDATE。外键
     ``parent_id -> taxonomy_tags.id`` 的插入检查会对父行取 FOR KEY SHARE，与父行的
@@ -420,19 +421,11 @@ def deprecate_tag(
     tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
     children = _children(session, ctx.org_id, tag_id, for_update=True)
     active_children = [child for child in children if child.status == "active"]
-    # migrate_references 默认 true；没有替代标签时默认不迁移，只有显式要求迁移
-    # 却没有 replacement_id 时才按 replacement_required 拒绝。
-    explicit_migrate = "migrate_references" in payload.model_fields_set
-    migrate_requested = bool(
-        payload.migrate_references
-        and (payload.replacement_id is not None or explicit_migrate)
-    )
     code = evaluate_deprecation(
         tag_status=tag.status,
         has_active_children=bool(active_children),
         replacement_id=payload.replacement_id,
         tag_id=tag.id,
-        migrate_references=migrate_requested,
     )
     if code == "tag_already_deprecated":
         raise _fail(
@@ -471,22 +464,16 @@ def deprecate_tag(
     tag.deprecation_reason = payload.reason
     tag.replacement_id = payload.replacement_id
     tag.updated_at = now
-    should_migrate = bool(payload.migrate_references and replacement is not None)
-    migration: dict[str, Any] = {
-        "requested": should_migrate,
-        "replacement_id": str(payload.replacement_id) if payload.replacement_id else None,
-        "moved": 0,
-        "merged": 0,
-    }
-    if should_migrate:
-        migration.update(_move_references(session, ctx.org_id, tag.id, replacement.id))
     session.commit()
     session.refresh(tag)
     return {
         "tag": tag_view(tag),
-        "reference_summary_before": summary_before,
-        "migration": migration,
-        "migrated_references": migration["moved"] + migration["merged"],
+        "references_retained": summary_before["total"],
+        "replacement_id": str(tag.replacement_id) if tag.replacement_id else None,
+        "migration": {
+            "required": True,
+            "endpoint": f"/api/taxonomy/tags/{tag.id}/migrate-references",
+        },
     }
 
 
@@ -495,13 +482,29 @@ def migrate_references(
     session: Session,
     ctx: RequestContext,
     tag_id: uuid.UUID,
-    replacement_id: uuid.UUID,
+    replacement_id: uuid.UUID | None,
 ) -> dict[str, Any]:
-    """已停用标签的一键引用迁移；锁等待上限 3s，超时返回 503 ``tag_locked``。"""
+    """已停用标签的一键引用迁移；锁等待上限 3s，超时返回 503 ``tag_locked``。
+
+    迁移是独立接口：标签必须已停用、没有 active 子标签、替代标签自身处于
+    active。自然键 ``(object_type, object_id)`` 判重后，重复行软删、唯一行改挂；
+    所有 UPDATE 与标签 ``replacement_id`` 更新在同一事务提交。
+    """
 
     tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
     if tag.status != "deprecated":
         raise _fail(409, "tag_not_deprecated", "只有已停用的标签才能迁移引用")
+    children = _children(session, ctx.org_id, tag_id, for_update=True)
+    active_children = [child for child in children if child.status == "active"]
+    if active_children:
+        raise _fail(
+            409,
+            "has_active_children",
+            MESSAGES["has_active_children"],
+            children=[tag_view(child) for child in active_children],
+        )
+    if replacement_id is None:
+        raise _fail(400, "replacement_required", MESSAGES["replacement_required"])
     if replacement_id == tag.id:
         raise _fail(422, "replacement_is_self", "替代标签不能是标签自身")
     replacement = get_tag(session, ctx.org_id, replacement_id)

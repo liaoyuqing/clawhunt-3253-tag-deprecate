@@ -11,7 +11,7 @@ def test_migrate_references_after_deprecation(client, db_session):
     old = create_tag(client, "旧标签")
     new = create_tag(client, "新标签")
     objects = [ok(create_object(client, f"企业{i}", [old["id"]]), 201) for i in range(3)]
-    ok(deprecate(client, old["id"], replacement_id=new["id"], migrate=False))
+    ok(deprecate(client, old["id"], replacement_id=new["id"]))
     body = ok(migrate(client, old["id"], new["id"]))
     assert body["migration"]["moved"] == 3
     assert body["migration"]["merged"] == 0
@@ -30,19 +30,25 @@ def test_migrate_references_after_deprecation(client, db_session):
     assert moved_rows == 3
 
 
-def test_one_shot_migration_during_deprecation(client):
+def test_deprecation_keeps_references_until_explicit_migration(client):
     old = create_tag(client, "旧标签")
     new = create_tag(client, "新标签")
     ok(create_object(client, "企业甲", [old["id"]]), 201)
     ok(create_object(client, "企业乙", [old["id"]]), 201)
-    body = ok(deprecate(client, old["id"], replacement_id=new["id"], migrate=True))
-    assert body["migration"]["requested"] is True
-    assert body["migration"]["moved"] == 2
-    assert body["migrated_references"] == 2
+    body = ok(deprecate(client, old["id"], replacement_id=new["id"]))
+    assert body["references_retained"] == 2
+    assert body["migration"]["required"] is True
     old_stats = ok(client.get(f"/api/taxonomy/tags/{old['id']}/references", headers=headers()))
     new_stats = ok(client.get(f"/api/taxonomy/tags/{new['id']}/references", headers=headers()))
-    assert old_stats["total"] == 0
-    assert new_stats["total"] == 2
+    assert old_stats["total"] == 2
+    assert new_stats["total"] == 0
+    moved = ok(migrate(client, old["id"], new["id"]))
+    assert moved["migration"]["moved"] == 2
+    assert moved["migration"]["migrated_references"] == 2
+    old_after = ok(client.get(f"/api/taxonomy/tags/{old['id']}/references", headers=headers()))
+    new_after = ok(client.get(f"/api/taxonomy/tags/{new['id']}/references", headers=headers()))
+    assert old_after["total"] == 0
+    assert new_after["total"] == 2
 
 
 def test_migration_merges_duplicate_reference(client, db_session):
@@ -50,7 +56,7 @@ def test_migration_merges_duplicate_reference(client, db_session):
     new = create_tag(client, "新标签")
     both = ok(create_object(client, "企业甲", [old["id"], new["id"]]), 201)
     only_old = ok(create_object(client, "企业乙", [old["id"]]), 201)
-    ok(deprecate(client, old["id"], replacement_id=new["id"], migrate=False))
+    ok(deprecate(client, old["id"], replacement_id=new["id"]))
     body = ok(migrate(client, old["id"], new["id"]))
     assert body["migration"]["moved"] == 1
     assert body["migration"]["merged"] == 1

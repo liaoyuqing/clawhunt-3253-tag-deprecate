@@ -24,7 +24,7 @@
 ## 批量迁移
 
 - `_move_references` 先读源标签 active 引用和目标标签自然键集合；命中目标自然键的源行软删（merged），其余改挂 `tag_id`（moved）。
-- 每 500 条一批 `UPDATE ... WHERE id IN (...)`，避免单条 SQL 参数过多；所有批次与停用字段、`session.commit()` 在同一事务，任一步异常整体回滚。
+- 每 500 条一批 `UPDATE ... WHERE id IN (...)`，避免单条 SQL 参数过多；所有批次与标签 `replacement_id` 更新在同一事务，任一步异常整体回滚。迁移是停用之后的独立请求，停用本身不触碰引用行。
 - 两处 `UPDATE` 都带 `.execution_options(synchronize_session=False)`：不同步 ORM identity map，避免大批量对象失效与额外 SELECT；调用方 commit 后再 `refresh` 标签。
 - 判重键固定为 `(object_type, object_id)` 自然键；引用行 id 只用于 UPDATE 定位，不参与合并/改挂判定。
 
