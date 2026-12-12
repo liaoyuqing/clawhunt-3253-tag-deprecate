@@ -102,7 +102,7 @@ def main() -> int:
         merged = migrate(client, child["id"], target["id"])
         assert merged.status_code == 200, merged.text
         assert merged.json()["migration"]["merged"] == 1
-        assert active_ref_count(session_factory, tag_id=child["id"]) == 0
+        assert active_ref_count(session_factory, tag_id=child["id"]) == 1
         assert active_ref_count(session_factory, tag_id=target["id"]) == 2
         assert len(active_refs(session_factory, tag_id=target["id"])) == 2
         with session_factory() as session:
@@ -116,7 +116,9 @@ def main() -> int:
                 )
             ).one()
         assert source_row.deleted_at is None
-        assert source_row.merged_into_id == target_row.id
+        assert source_row.tag_id == uuid.UUID(child["id"])
+        assert target_row.tag_id == uuid.UUID(target["id"])
+        assert len(active_refs(session_factory, tag_id=child["id"])) == 1
         _step(8, "merged=1 source_kept=1 references_on_target=2")
 
     print("DEMO_ALL_OK", flush=True)

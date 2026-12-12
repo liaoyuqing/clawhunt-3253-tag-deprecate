@@ -9,9 +9,9 @@
 
 ## 唯一部分索引：最终防线
 
-- `uq_tag_references_active`：`(tag_id, object_type, object_id) WHERE deleted_at IS NULL AND merged_into_id IS NULL`，PostgreSQL 部分唯一索引。
+- `uq_tag_references_active`：`(tag_id, object_type, object_id) WHERE deleted_at IS NULL`，PostgreSQL 部分唯一索引。
 - 任何并发路径只要产生同一标签下同一对象的第二条 active 引用，数据库就报 `IntegrityError`，事务回滚；正确性不依赖应用层“先查后写”的时序。
-- 历史行 `deleted_at IS NOT NULL` 与合并行 `merged_into_id IS NOT NULL` 都不受该索引约束；合并保留源行（`deleted_at` 仍为 NULL）以便追溯。
+- 历史行 `deleted_at IS NOT NULL` 不受该索引约束；迁移合并时源行原样保留（仍 active，仍挂在旧标签），因此不会与目标标签的同对象引用冲突。
 - 标签自身还有 `(org_id, parent_id, name) WHERE deleted_at IS NULL` 且 `NULLS NOT DISTINCT` 的唯一索引，防止并发建同名标签。
 
 ## 锁等待与 503
@@ -23,10 +23,10 @@
 
 ## 批量迁移
 
-- `_move_references` 先读源标签 active 引用和目标标签自然键集合；命中目标自然键的源行保留并写 `merged_into_id = 目标引用 id`（merged），其余改挂 `tag_id`（moved）。
+- `_move_references` 先读源标签 active 引用和目标标签自然键集合；命中目标自然键的源行完全不动、只计入 merged，其余改挂 `tag_id`（moved）。
 - 每 500 条一批 `UPDATE ... WHERE id IN (...)`，避免单条 SQL 参数过多；所有批次与标签 `replacement_id` 更新在同一事务，任一步异常整体回滚。迁移是停用之后的独立请求，停用本身不触碰引用行。
 - 两处 `UPDATE` 都带 `.execution_options(synchronize_session=False)`：不同步 ORM identity map，避免大批量对象失效与额外 SELECT；调用方 commit 后再 `refresh` 标签。
-- 判重键固定为 `(object_type, object_id)` 自然键；引用行 id 只用于 UPDATE 定位与写 `merged_into_id`，不参与判重。
+- 判重键固定为 `(object_type, object_id)` 自然键；引用行 id 只用于 UPDATE 定位，不参与判重，merged 不产生任何写操作。
 
 ## 失败路径
 

@@ -11,7 +11,7 @@
 [11/16] PASS  状态机：条件齐备 -> 继续（None）
 [12/16] PASS  错误码映射：校验类 400/422、冲突类 409、可用性 503 覆盖全部关键码
 [13/16] PASS  DDL 1/4：标签唯一索引编译出 NULLS NOT DISTINCT
-[14/16] PASS  DDL 2/4：两个唯一索引都是部分索引（引用谓词含 merged_into_id）
+[14/16] PASS  DDL 2/4：两个唯一索引都是部分索引（引用谓词为 deleted_at IS NULL）
 [15/16] PASS  DDL 3/4：建表语句包含三条 CHECK 约束名
 [16/16] PASS  DDL 4/4：建表语句包含 CHECK，索引语句包含两个唯一索引名
 SELFCHECK 16/16 PASS

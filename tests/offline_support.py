@@ -50,7 +50,7 @@ def sqlite_engine():
             text(
                 "CREATE UNIQUE INDEX uq_tag_references_active "
                 "ON taxonomy_tag_references (tag_id, object_type, object_id) "
-                "WHERE deleted_at IS NULL AND merged_into_id IS NULL"
+                "WHERE deleted_at IS NULL"
             )
         )
     return engine
@@ -89,7 +89,6 @@ def active_refs(
 
     statement = select(TagReference).where(
         TagReference.deleted_at.is_(None),
-        TagReference.merged_into_id.is_(None),
     )
     if tag_id is not None:
         statement = statement.where(TagReference.tag_id == uuid.UUID(tag_id))
@@ -104,7 +103,6 @@ def active_ref_count(session_factory: sessionmaker[Session], **filters: str) -> 
 
     statement = select(func.count()).select_from(TagReference).where(
         TagReference.deleted_at.is_(None),
-        TagReference.merged_into_id.is_(None),
     )
     if "tag_id" in filters:
         statement = statement.where(TagReference.tag_id == uuid.UUID(filters["tag_id"]))

@@ -28,7 +28,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 - **停用后拒绝新选用**：本单标签域的主路径是 `POST /api/taxonomy/tags/{id}/references`：`assert_tags_selectable` 先对标签行取 `FOR UPDATE`，任一标签 `status=deprecated` 时 422 `tag_deprecated` 并列出违规标签，引用表零新增。`POST /api/taxonomy/objects` 复用同一护栏（集成示例），同样整单拒绝，不产生半成品对象。
 - **既有引用保留**：`deprecate` 只写标签行（`status/deprecated_at/deprecated_by/deprecation_reason/replacement_id`），**不 UPDATE、不软删、不合并任何 `taxonomy_tag_references` 行**；对象的 `tag_id` 与引用统计保持原样，对象详情与引用统计返回 `deprecated: true`。
 - **子标签先处理**：存在 `status=active` 且未软删除的子标签时，停用返回 409 `has_active_children`，响应带子标签列表；父标签状态保持 `active`。已 deprecated 的子标签视为已处理，不阻断；软删子标签不在 active 集合。停用响应始终带 `children:[{id,name,status}]`，调用方不靠错误码猜判据。
-- **迁移必须显式调用**：只有 `POST /tags/{id}/migrate-references {replacement_id}` 才移动引用；缺替代标签返回 **400 `replacement_required`**，标签未停用返回 **409 `tag_not_deprecated`**，仍有 active 子标签返回 **409 `has_active_children`**，替代标签非 active 返回 **422 `replacement_not_active`**。目标标签已引用同一自然键 `(object_type, object_id)` 时合并（源行保留，`deleted_at` 仍为 NULL，写入 `merged_into_id = 目标引用 id`，`merged`），否则改挂（`moved`）；按 500 行一批 UPDATE，所有批次与标签 `replacement_id` 更新在同一事务提交。
+- **迁移必须显式调用**：只有 `POST /tags/{id}/migrate-references {replacement_id}` 才移动引用；缺替代标签返回 **400 `replacement_required`**，标签未停用返回 **409 `tag_not_deprecated`**，仍有 active 子标签返回 **409 `has_active_children`**，替代标签非 active 返回 **422 `replacement_not_active`**。目标标签已引用同一自然键 `(object_type, object_id)` 时合并（源行完全不动，`tag_id` 与 `deleted_at` 均不改，仅计数 `merged`），否则改挂（`moved`）；按 500 行一批 UPDATE，所有批次与标签 `replacement_id` 更新在同一事务提交。
 - **可用性**：停用/迁移在取 `FOR UPDATE` 前设置 `SET LOCAL lock_timeout='3000ms'`（仅 PostgreSQL）；PG `55P03` 或 `lock timeout` / `canceling statement` 文本统一转 **503 `tag_locked`**，带 `retry_after_ms=1000`；父行锁对并发插入的阻塞最长 3s，不会无限挂住。其他 `OperationalError` 仍 500。
 - **写接口租户签名**：生产默认 fail-closed；缺 `GATEWAY_HMAC_SECRET` 服务起不来，开发/测试需显式 `APP_ENV=dev`。签名串为 `org:actor:ts`，时间窗 300 秒。读接口保持轻量，不要求签名。
 
@@ -180,5 +180,5 @@ docker-compose.yml   postgres:16 + pg_isready healthcheck，一条命令起真�
 
 - `taxonomy_tags` 上 `(org_id, parent_id, name)` 唯一索引使用 `NULLS NOT DISTINCT` + `WHERE deleted_at IS NULL`，根标签同名也会被拦。
 - 停用状态有 CHECK 约束：`status='deprecated'` 必须与 `deprecated_at IS NOT NULL` 一致，避免半停用状态。
-- 引用表 `(tag_id, object_type, object_id) WHERE deleted_at IS NULL AND merged_into_id IS NULL` 部分唯一索引保证同一标签下同一对象只有一条 active 引用；迁移合并按 `(object_type, object_id)` 自然键判重，源行保留并写 `merged_into_id`，引用行 id 只用于批量 `UPDATE ... WHERE id IN`，不参与判重。
-- **边界分层**：`NULLS NOT DISTINCT` 是 PostgreSQL 专有语义，SQLite 不支持。离线用例把引用表唯一索引显式重建为 SQLite 部分唯一索引（`WHERE deleted_at IS NULL AND merged_into_id IS NULL`），验证去重、合并保留行与历史行放行；PG 专有 DDL 由 `scripts/selfcheck_offline.py` 用 PostgreSQL 方言编译断言（`DDL 4/4 PASS`），并在 `tests/test_migration.py` 的真实 PG16 用例中覆盖。因此离线测试是快速回归，不替代 AC 的 PG 证据。
+- 引用表 `(tag_id, object_type, object_id) WHERE deleted_at IS NULL` 部分唯一索引保证同一标签下同一对象只有一条 active 引用；迁移合并按 `(object_type, object_id)` 自然键判重，命中时源行原样保留，引用行 id 只用于批量 `UPDATE ... WHERE id IN`，不参与判重。
+- **边界分层**：`NULLS NOT DISTINCT` 是 PostgreSQL 专有语义，SQLite 不支持。离线用例把引用表唯一索引显式重建为 SQLite 部分唯一索引（`WHERE deleted_at IS NULL`），验证去重与历史行放行；PG 专有 DDL 由 `scripts/selfcheck_offline.py` 用 PostgreSQL 方言编译断言（`DDL 4/4 PASS`），并在 `tests/test_migration.py` 的真实 PG16 用例中覆盖。因此离线测试是快速回归，不替代 AC 的 PG 证据。

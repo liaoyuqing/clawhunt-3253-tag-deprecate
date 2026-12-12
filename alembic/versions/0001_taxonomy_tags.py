@@ -77,18 +77,11 @@ def upgrade() -> None:
         sa.Column("tag_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("object_type", sa.String(length=64), nullable=False),
         sa.Column("object_id", postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column("merged_into_id", postgresql.UUID(as_uuid=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("created_by", postgresql.UUID(as_uuid=True), nullable=True),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
         sa.ForeignKeyConstraint(["tag_id"], ["taxonomy_tags.id"], name="fk_tag_references_tag", ondelete="RESTRICT"),
-        sa.ForeignKeyConstraint(
-            ["merged_into_id"],
-            ["taxonomy_tag_references.id"],
-            name="fk_tag_references_merged_into",
-            ondelete="SET NULL",
-        ),
         sa.PrimaryKeyConstraint("id", name="pk_taxonomy_tag_references"),
     )
     op.create_index(
@@ -101,11 +94,10 @@ def upgrade() -> None:
         "taxonomy_tag_references",
         ["org_id", "object_type", "object_id", "deleted_at"],
     )
-    op.create_index("ix_tag_references_merged_into", "taxonomy_tag_references", ["merged_into_id"])
     op.execute(
         "CREATE UNIQUE INDEX uq_tag_references_active "
         "ON taxonomy_tag_references (tag_id, object_type, object_id) "
-        "WHERE deleted_at IS NULL AND merged_into_id IS NULL"
+        "WHERE deleted_at IS NULL"
     )
 
 

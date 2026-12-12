@@ -99,7 +99,7 @@ class TagReference(TimestampMixin, Base):
             "object_type",
             "object_id",
             unique=True,
-            postgresql_where=text("deleted_at IS NULL AND merged_into_id IS NULL"),
+            postgresql_where=text("deleted_at IS NULL"),
         ),
         Index("ix_tag_references_org_tag", "org_id", "tag_id", "deleted_at"),
         Index(
@@ -109,7 +109,6 @@ class TagReference(TimestampMixin, Base):
             "object_id",
             "deleted_at",
         ),
-        Index("ix_tag_references_merged_into", "merged_into_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -120,7 +119,3 @@ class TagReference(TimestampMixin, Base):
     )
     object_type: Mapped[str] = mapped_column(String(64), nullable=False)
     object_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
-    # 合并保留源行：指向目标标签上同一自然键的 active 引用；非空即视为已并入、不再 active。
-    merged_into_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("taxonomy_tag_references.id", ondelete="SET NULL")
-    )

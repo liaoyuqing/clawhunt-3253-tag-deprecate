@@ -48,7 +48,7 @@ def test_migrate_moves_references(offline_client) -> None:
 
 
 def test_migrate_merge_keeps_source_row(offline_client) -> None:
-    """merged：目标已有同一对象时保留源行，写 merged_into_id，不软删、不重复改挂。"""
+    """merged：目标已有同一对象时源行原样保留，不改 tag_id、不软删、不写库。"""
 
     client, session_factory = offline_client
     source = create_tag(client, "源标签")
@@ -59,7 +59,7 @@ def test_migrate_merge_keeps_source_row(offline_client) -> None:
     body = ok(migrate(client, source["id"], target["id"]))
     assert body["migration"]["moved"] == 0
     assert body["migration"]["merged"] == 1
-    assert active_ref_count(session_factory, tag_id=source["id"]) == 0
+    assert active_ref_count(session_factory, tag_id=source["id"]) == 1
     assert active_ref_count(session_factory, tag_id=target["id"]) == 1
     assert active_refs(session_factory, tag_id=target["id"])[0].object_id == uuid.UUID(shared["id"])
     object_id = uuid.UUID(shared["id"])
@@ -77,17 +77,20 @@ def test_migrate_merge_keeps_source_row(offline_client) -> None:
             )
         ).one()
     assert source_row.deleted_at is None, "合并不得软删源行"
-    assert source_row.merged_into_id == target_row.id
+    assert source_row.tag_id == uuid.UUID(source["id"]), "合并不得改挂源行"
     assert target_row.deleted_at is None
-    assert target_row.merged_into_id is None
+    assert target_row.tag_id == uuid.UUID(target["id"])
+    with session_factory() as session:
+        assert len(session.scalars(select(TagReference)).all()) == 2, "合并不得增删引用行"
     source_stats = client.get(
         f"/api/taxonomy/tags/{source['id']}/references", headers=headers()
     ).json()
-    assert source_stats["total"] == 0, "已并入的源行不再算作源标签 active 引用"
+    assert source_stats["total"] == 1, "源行仍挂在旧标签上，读取时按旧标签状态标记 deprecated"
+    assert source_stats["items"][0]["deprecated"] is True
 
 
 def test_merge_conflict_not_unique_violation(offline_client) -> None:
-    """合并路径不抛 IntegrityError：源行保留为已并入，目标 active 行各只一条。"""
+    """合并路径不抛 IntegrityError：源行原样保留，目标 active 行各只一条。"""
 
     client, session_factory = offline_client
     source = create_tag(client, "冲突源标签")
@@ -99,12 +102,11 @@ def test_merge_conflict_not_unique_violation(offline_client) -> None:
     body = ok(migrate(client, source["id"], target["id"]))
     assert body["migration"]["moved"] == 0
     assert body["migration"]["merged"] == 2
-    assert active_ref_count(session_factory, tag_id=source["id"]) == 0
+    assert active_ref_count(session_factory, tag_id=source["id"]) == 2
     assert active_ref_count(session_factory, tag_id=target["id"]) == 2
     with session_factory() as session:
         rows = list(session.scalars(select(TagReference)).all())
     assert len(rows) == 4
-    assert len([row for row in rows if row.merged_into_id is not None]) == 2
     assert len([row for row in rows if row.deleted_at is not None]) == 0
     assert {row.object_id for row in rows if row.tag_id == uuid.UUID(target["id"])} == {
         uuid.UUID(first["id"]),
