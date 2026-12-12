@@ -1,19 +1,23 @@
 """离线 API 测试：SQLite in-memory + FastAPI TestClient，无需 PostgreSQL 即可验证 AC1/AC2/AC3。
 
 与真实 PostgreSQL 测试的分工：
-- 本文件覆盖接口行为（409/422 分支、引用保留、org 头校验）与 DDL 语义的接口侧；
+- 本文件覆盖接口行为（409/422 分支、引用保留、迁移合并去重、事务回滚、org 头校验）；
 - tests/test_ac*.py 在真实 PG16 上覆盖事务、行锁与真实部分唯一索引；
-- SQLite 会忽略 postgresql_where / postgresql_nulls_not_distinct，这是预期行为，DDL 本身由
-  scripts/selfcheck_offline.py 用 PostgreSQL 方言编译断言。
+- `NULLS NOT DISTINCT` 是 PostgreSQL 专有语义，SQLite 不支持：本文件把引用表的唯一索引显式
+  重建为 SQLite 部分唯一索引（`WHERE deleted_at IS NULL`）来验证去重与历史行放行；PG 侧 DDL
+  语义由 scripts/selfcheck_offline.py 用 PostgreSQL 方言编译断言，并由 tests/test_migration.py
+  在真实 PG16 上覆盖。缺口是分层承认的，不是漏测。
 """
 
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import DefaultClause
@@ -40,6 +44,17 @@ def _sqlite_engine():
             if default is not None and "now()" in str(default.arg).lower():
                 column.server_default = DefaultClause(text("CURRENT_TIMESTAMP"))
     Base.metadata.create_all(engine)
+    # SQLite 不认 postgresql_where：create_all 会退化成全表唯一索引，导致软删历史行无法重复插入。
+    # 这里显式重建为真正的部分唯一索引，让离线用例验证的是与 PG 相同的去重条件。
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX IF EXISTS uq_tag_references_active"))
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX uq_tag_references_active "
+                "ON taxonomy_tag_references (tag_id, object_type, object_id) "
+                "WHERE deleted_at IS NULL"
+            )
+        )
     return engine
 
 
@@ -69,6 +84,30 @@ def offline_client():
 def _rows(session_factory, model) -> int:
     with session_factory() as session:
         return session.scalar(select(func.count()).select_from(model))
+
+
+def _active_refs(session_factory, object_id: str) -> int:
+    with session_factory() as session:
+        return session.scalar(
+            select(func.count())
+            .select_from(TagReference)
+            .where(
+                TagReference.object_id == uuid.UUID(object_id),
+                TagReference.deleted_at.is_(None),
+            )
+        )
+
+
+def _merged_rows(session_factory, tag_id: str) -> int:
+    with session_factory() as session:
+        return session.scalar(
+            select(func.count())
+            .select_from(TagReference)
+            .where(
+                TagReference.tag_id == uuid.UUID(tag_id),
+                TagReference.deleted_at.is_not(None),
+            )
+        )
 
 
 def test_ac1_new_object_rejects_deprecated_tag(offline_client) -> None:
@@ -152,3 +191,101 @@ def test_invalid_org_header_is_rejected_offline(offline_client) -> None:
     response = client.get("/api/taxonomy/tags", headers={"X-Org-Id": "not-a-uuid"})
     assert response.status_code == 400, response.text
     assert response.json()["detail"]["code"] == "invalid_org"
+
+
+def test_migration_merges_duplicate_reference(offline_client) -> None:
+    """迁移去重：目标标签已引用同一对象时，源引用软删（merged），不产生第二条 active 引用。"""
+
+    client, sessions = offline_client
+    keep = create_tag(client, "保留标签")
+    retire = create_tag(client, "待停用标签")
+    created = create_object(client, "双标签对象", [keep["id"], retire["id"]])
+    assert created.status_code == 201, created.text
+    object_id = created.json()["id"]
+    assert _active_refs(sessions, object_id) == 2
+
+    response = deprecate(
+        client, retire["id"], replacement_id=keep["id"], migrate=True
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["migration"] == {
+        "requested": True,
+        "replacement_id": keep["id"],
+        "moved": 0,
+        "merged": 1,
+    }
+    assert payload["migrated_references"] == 1
+    assert _active_refs(sessions, object_id) == 1
+    assert _merged_rows(sessions, retire["id"]) == 1
+
+    detail = client.get(f"/api/taxonomy/objects/{object_id}", headers=headers()).json()
+    assert detail["tag_count"] == 1
+    assert detail["tags"][0]["id"] == keep["id"]
+
+
+def test_reference_unique_index_is_partial(offline_client) -> None:
+    """部分唯一索引：同标签同对象的第二条 active 引用被拒，deleted_at 非空的历史行放行。"""
+
+    client, sessions = offline_client
+    tag = create_tag(client, "唯一性标签")
+    created = create_object(client, "唯一性对象", [tag["id"]])
+    assert created.status_code == 201, created.text
+    tag_id = uuid.UUID(tag["id"])
+    object_id = uuid.UUID(created.json()["id"])
+
+    with sessions() as session:
+        session.add(
+            TagReference(
+                org_id=ORG_A,
+                tag_id=tag_id,
+                object_type="member_company",
+                object_id=object_id,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.commit()
+
+    with sessions() as session:
+        session.add(
+            TagReference(
+                org_id=ORG_A,
+                tag_id=tag_id,
+                object_type="member_company",
+                object_id=object_id,
+                deleted_at=datetime.now(timezone.utc),
+            )
+        )
+        session.commit()
+
+    assert _active_refs(sessions, str(object_id)) == 1
+    assert _rows(sessions, TagReference) == 2
+
+
+def test_failed_migration_rolls_back_deprecation(offline_client, monkeypatch) -> None:
+    """停用与迁移同事务：迁移抛异常时标签仍 active、引用不变、无 merged 记录。"""
+
+    import app.service as service
+
+    client, sessions = offline_client
+    retire = create_tag(client, "回滚源标签")
+    keep = create_tag(client, "回滚目标标签")
+    created = create_object(client, "回滚对象", [retire["id"]])
+    assert created.status_code == 201, created.text
+    object_id = created.json()["id"]
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("forced migration failure")
+
+    monkeypatch.setattr(service, "_move_references", boom)
+    with pytest.raises(RuntimeError):
+        deprecate(client, retire["id"], replacement_id=keep["id"], migrate=True)
+
+    detail = client.get(
+        f"/api/taxonomy/tags/{retire['id']}", headers=headers()
+    ).json()["tag"]
+    assert detail["status"] == "active"
+    assert detail["deprecated_at"] is None
+    assert detail["replacement_id"] is None
+    assert _active_refs(sessions, object_id) == 1
+    assert _merged_rows(sessions, retire["id"]) == 0
