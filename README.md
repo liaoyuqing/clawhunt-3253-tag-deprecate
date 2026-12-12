@@ -97,6 +97,17 @@ python -m pytest -q --cov=app --cov-report=term-missing   # TOTAL 94%
 python scripts/ac_report.py           # 7/7 checks passed，写 docs/checks/ac-states.log
 ```
 
+### Docker Compose（真实 PG16）
+
+```bash
+docker compose up -d --wait
+export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=postgres PGDATABASE=postgres
+python -m alembic upgrade head
+python -m pytest -q -m pg
+```
+
+CI 见 `.github/workflows/ci.yml`：`offline` job 与带 `postgres:16` service 的 `pg` job 各跑一遍。锁顺序、唯一部分索引作为最终防线、`lock_timeout=3s`/503 与回滚路径见 `docs/CONCURRENCY.md`。
+
 计数口径：`-m offline` 为 16 selected / 38 deselected，`-m pg` 为 38 selected / 16 deselected，全量为 54 passed（16+38）；deselected 是未选中，不是失败。
 
 Windows 对照：把 `. .venv/bin/activate` 换成 `.\.venv\Scripts\Activate.ps1`，环境变量换成 `$env:PGHOST='<db-host>'; $env:PGPORT='5432'; $env:PGUSER='postgres'; $env:PGPASSWORD='***'; $env:PGDATABASE='taxonomy_demo'`，其余命令相同。
@@ -124,6 +135,9 @@ tests/               54 条测试：AC1 选用拦截、AC2 引用保留、AC3 �
 scripts/             版本探针、schema 重建、AC 检查表、证据生成、日志路径归一
 evidence/            真实运行原始输出（命令 + 输出 + EXIT_CODE），绝对路径已归一为 <repo> / <venv>，主机/端口/口令已脱敏；08 为敏感信息自查
 docs/checks/         AC 状态检查表
+docs/CONCURRENCY.md  锁顺序、唯一部分索引最终防线、3s 超时/503 与回滚路径
+docker-compose.yml   postgres:16 + pg_isready healthcheck，一条命令起真实库
+.github/workflows/  CI：offline job 与带 postgres:16 service 的 pg job
 ```
 
 ## 与验收项的对应
