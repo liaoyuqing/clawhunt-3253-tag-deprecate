@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import os
+import time
 import uuid
 from dataclasses import dataclass
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
+
+GATEWAY_SECRET_ENV = "GATEWAY_HMAC_SECRET"
+GATEWAY_MAX_SKEW_SECONDS = 300
 
 
 @dataclass(frozen=True)
@@ -48,3 +55,40 @@ def request_context(
     site_id = _parse_uuid(x_site_id, label="X-Site-Id", code="invalid_site")
     actor_id = _parse_uuid(x_actor_id, label="X-Actor-Id", code="invalid_actor")
     return RequestContext(org_id=org_id, site_id=site_id, actor_id=actor_id)
+
+
+def _signature_error(code: str, message: str) -> HTTPException:
+    """网关联署失败：401 + 稳定错误码，不泄露密钥或期望签名。"""
+
+    return HTTPException(status_code=401, detail={"code": code, "message": message})
+
+
+def write_context(
+    ctx: RequestContext = Depends(request_context),
+    x_gateway_ts: str | None = Header(default=None, alias="X-Gateway-Ts"),
+    x_gateway_signature: str | None = Header(default=None, alias="X-Gateway-Signature"),
+) -> RequestContext:
+    """写接口上下文：配置 GATEWAY_HMAC_SECRET 时强制校验网关联署。
+
+    签名串为 ``org_id:actor_id:ts``（ts 为 Unix 秒），签名是 HMAC-SHA256 的
+    十六进制小写串；时间戳偏离当前时间超过 300 秒即拒绝。未配置 secret 时
+    保持本地/测试直接可用，不要求额外请求头。
+    """
+
+    secret = os.environ.get(GATEWAY_SECRET_ENV)
+    if not secret:
+        return ctx
+    if not x_gateway_ts or not x_gateway_signature:
+        raise _signature_error("gateway_signature_invalid", "缺少网关联署请求头")
+    try:
+        timestamp = int(x_gateway_ts)
+    except ValueError:
+        raise _signature_error("gateway_signature_invalid", "网关联署时间戳不合法") from None
+    if abs(int(time.time()) - timestamp) > GATEWAY_MAX_SKEW_SECONDS:
+        raise _signature_error("gateway_signature_expired", "网关联署已过期，请重新发起请求")
+    actor = str(ctx.actor_id) if ctx.actor_id is not None else ""
+    message = f"{ctx.org_id}:{actor}:{timestamp}".encode("utf-8")
+    expected = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, x_gateway_signature.strip().lower()):
+        raise _signature_error("gateway_signature_invalid", "网关联署校验失败")
+    return ctx

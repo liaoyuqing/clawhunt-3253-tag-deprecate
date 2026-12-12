@@ -12,6 +12,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import time
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -29,7 +32,7 @@ from sqlalchemy.schema import DefaultClause
 from app.db import get_session
 from app.main import app
 from app.models import Base, Tag, TagReference, TaggedObject
-from tests.support import ORG_A, create_object, create_tag, deprecate, headers, migrate
+from tests.support import ACTOR, ORG_A, create_object, create_tag, deprecate, headers, migrate
 
 pytestmark = pytest.mark.offline
 
@@ -114,6 +117,26 @@ def _merged_rows(session_factory, tag_id: str) -> int:
         )
 
 
+def _gateway_headers(
+    secret: str,
+    *,
+    timestamp: int | None = None,
+    signature: str | None = None,
+    org: uuid.UUID = ORG_A,
+) -> dict[str, str]:
+    """构造网关联署头；timestamp 省略时取当前 Unix 秒。"""
+
+    ts = int(time.time()) if timestamp is None else timestamp
+    if signature is None:
+        message = f"{org}:{ACTOR}:{ts}".encode("utf-8")
+        signature = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return {
+        **headers(org),
+        "X-Gateway-Ts": str(ts),
+        "X-Gateway-Signature": signature,
+    }
+
+
 def test_ac1_new_object_rejects_deprecated_tag(offline_client) -> None:
     """AC1：停用后新建对象选用该标签 -> 422 tag_deprecated，且对象不落库。"""
 
@@ -166,6 +189,21 @@ def test_ac3_active_child_blocks_deprecation(offline_client) -> None:
 
     assert deprecate(client, child["id"]).status_code == 200
     assert deprecate(client, parent["id"]).status_code == 200
+
+
+def test_parent_with_deprecated_children_can_be_deprecated(offline_client) -> None:
+    """AC3：deprecated 子标签已处理，不阻断父标签停用；migration.moved=0。"""
+
+    client, _ = offline_client
+    parent = create_tag(client, "父标签")
+    child = create_tag(client, "已停用子标签", parent_id=parent["id"])
+    assert deprecate(client, child["id"]).status_code == 200
+
+    response = deprecate(client, parent["id"])
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["migration"]["moved"] == 0
+    assert payload["tag"]["status"] == "deprecated"
 
 
 def test_replacement_must_not_be_self(offline_client) -> None:
@@ -496,3 +534,89 @@ def test_lock_timeout_maps_to_503_tag_locked(offline_client, monkeypatch) -> Non
     assert detail["code"] == "tag_locked"
     assert detail["retry_after_ms"] == 1000
     assert "稍后重试" in detail["message"]
+
+
+def test_gateway_signature_accepts_valid_request(offline_client, monkeypatch) -> None:
+    """配置 secret 后，正确签名（org:actor:ts、300s 内）允许写接口。"""
+
+    monkeypatch.setenv("GATEWAY_HMAC_SECRET", "gateway-test-secret")
+    client, _ = offline_client
+    tag = create_tag(client, "网关联署标签")
+
+    response = client.post(
+        f"/api/taxonomy/tags/{tag['id']}/deprecate",
+        json={"reason": "带网关联署停用"},
+        headers=_gateway_headers("gateway-test-secret"),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["tag"]["status"] == "deprecated"
+
+
+def test_gateway_signature_rejects_wrong_signature(offline_client, monkeypatch) -> None:
+    """配置 secret 后，错误签名返回 401 gateway_signature_invalid，标签保持不变。"""
+
+    monkeypatch.setenv("GATEWAY_HMAC_SECRET", "gateway-test-secret")
+    client, _ = offline_client
+    tag = create_tag(client, "错误签名标签")
+
+    bad = client.post(
+        f"/api/taxonomy/tags/{tag['id']}/deprecate",
+        json={"reason": "错误签名"},
+        headers=_gateway_headers("gateway-test-secret", signature="0" * 64),
+    )
+    assert bad.status_code == 401, bad.text
+    assert bad.json()["detail"]["code"] == "gateway_signature_invalid"
+
+    missing = client.post(
+        f"/api/taxonomy/tags/{tag['id']}/deprecate",
+        json={"reason": "缺少签名"},
+        headers=headers(),
+    )
+    assert missing.status_code == 401, missing.text
+    assert missing.json()["detail"]["code"] == "gateway_signature_invalid"
+    assert client.get(f"/api/taxonomy/tags/{tag['id']}", headers=headers()).json()["tag"][
+        "status"
+    ] == "active"
+
+    # 另外两个写接口同样受网关联署保护。
+    object_response = client.post(
+        "/api/taxonomy/objects",
+        json={"object_type": "member_company", "title": "越权对象", "tag_ids": []},
+        headers=headers(),
+    )
+    assert object_response.status_code == 401, object_response.text
+    migrate_response = client.post(
+        f"/api/taxonomy/tags/{tag['id']}/migrate-references",
+        json={"replacement_id": str(uuid.uuid4())},
+        headers=headers(),
+    )
+    assert migrate_response.status_code == 401, migrate_response.text
+
+
+def test_gateway_signature_rejects_expired_timestamp(offline_client, monkeypatch) -> None:
+    """配置 secret 后，时间戳偏离超过 300 秒返回 401 gateway_signature_expired。"""
+
+    monkeypatch.setenv("GATEWAY_HMAC_SECRET", "gateway-test-secret")
+    client, _ = offline_client
+    tag = create_tag(client, "过期签名标签")
+    stale = int(time.time()) - 301
+
+    response = client.post(
+        f"/api/taxonomy/tags/{tag['id']}/deprecate",
+        json={"reason": "过期签名"},
+        headers=_gateway_headers("gateway-test-secret", timestamp=stale),
+    )
+    assert response.status_code == 401, response.text
+    assert response.json()["detail"]["code"] == "gateway_signature_expired"
+
+
+def test_gateway_signature_is_optional_when_secret_unset(offline_client, monkeypatch) -> None:
+    """未配置 GATEWAY_HMAC_SECRET 时不校验网关联署，本地/测试可直接调用。"""
+
+    monkeypatch.delenv("GATEWAY_HMAC_SECRET", raising=False)
+    client, _ = offline_client
+    tag = create_tag(client, "未配置签名标签")
+
+    response = deprecate(client, tag["id"])
+    assert response.status_code == 200, response.text
+    assert response.json()["tag"]["status"] == "deprecated"

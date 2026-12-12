@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app import service
-from app.context import RequestContext, request_context
+from app.context import RequestContext, request_context, write_context
 from app.db import get_session
 from app.schemas import DeprecateRequest, MigrateReferencesRequest, ObjectCreate, TagCreate
 
@@ -66,7 +66,7 @@ def get_tag_references(
 def deprecate_tag(
     tag_id: uuid.UUID,
     payload: DeprecateRequest,
-    ctx: RequestContext = Depends(request_context),
+    ctx: RequestContext = Depends(write_context),
     session: Session = Depends(get_session),
 ) -> dict:
     """停用标签；有未停用子标签时返回 409；提供 replacement_id 时默认在同一次停用中迁移引用（显式 false 可关闭）。"""
@@ -78,7 +78,7 @@ def deprecate_tag(
 def migrate_references(
     tag_id: uuid.UUID,
     payload: MigrateReferencesRequest,
-    ctx: RequestContext = Depends(request_context),
+    ctx: RequestContext = Depends(write_context),
     session: Session = Depends(get_session),
 ) -> dict:
     """把已停用标签的既有引用一键迁到替代标签。"""
@@ -89,7 +89,7 @@ def migrate_references(
 @router.post("/objects", status_code=201)
 def create_object(
     payload: ObjectCreate,
-    ctx: RequestContext = Depends(request_context),
+    ctx: RequestContext = Depends(write_context),
     session: Session = Depends(get_session),
 ) -> dict:
     """新建对象并选用标签；已停用标签会被拒绝（422）。"""

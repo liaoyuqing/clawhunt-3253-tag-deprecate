@@ -1,8 +1,8 @@
 # 标签停用与引用检查服务（taxonomy tags deprecation）
 
-FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块：标签停用、停用前引用统计、停用后新对象选用拦截、既有引用保留并标记 deprecated、引用一键迁移、子标签冲突保护。
+FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块：标签停用、停用前引用统计、停用后新对象选用拦截、既有引用保留并标记 deprecated、引用一键迁移、子标签冲突保护、写接口网关联署。
 
-> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：`main` 包含建表迁移、领域服务、HTTP 路由、54 条测试（38 条真实 PG16 + 16 条离线）与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
+> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：`main` 包含建表迁移、领域服务、HTTP 路由、59 条测试（38 条真实 PG16 + 21 条离线）与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
 
 ## 接口
 
@@ -20,6 +20,8 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 
 租户上下文由请求头强制校验：`X-Org-Id` 必填，缺失返回 **400 `org_required`**，不是合法 UUID 返回 **400 `invalid_org`**；`X-Site-Id` / `X-Actor-Id` 可选，格式非法分别返回 400 `invalid_site` / `invalid_actor`。校验在依赖注入阶段完成，任何路由都不会在缺少租户的情况下进入业务逻辑；所有查询都带 `org_id` 条件，跨租户既不可见也不可选用（见 `app/context.py`）。
 
+配置 `GATEWAY_HMAC_SECRET` 后，`deprecate` / `migrate-references` / `objects` 三个写接口额外要求 `X-Gateway-Ts`（Unix 秒）与 `X-Gateway-Signature = HMAC-SHA256(secret, f"{org_id}:{actor_id}:{ts}")`，偏差超过 300 秒返回 **401 `gateway_signature_expired`**，缺失或签名不符返回 **401 `gateway_signature_invalid`**；未配置时跳过校验，保持本地与离线测试可直接运行。
+
 ## 关键语义
 
 - **停用后拒绝新选用**：`POST /api/taxonomy/objects` 会先锁定本次选用的标签集合，任一标签 `status=deprecated` 时整单 422，错误体 `detail.code=tag_deprecated` 并列出违规标签 id；事务回滚，不产生半成品对象。
@@ -27,6 +29,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 - **子标签先处理**：存在 `status=active` 且未软删除的子标签时，停用返回 409 `has_active_children`，响应带子标签列表；父标签状态保持 `active`。
 - **一键迁移默认开启**：停用时只要提供 `replacement_id`，引用就在同一事务内迁移；显式 `migrate_references=false` 才只停用、保留原引用。没有替代标签时默认不迁移，显式 true 才因缺少替代标签返回 **400 `replacement_required`**。目标标签已引用同一对象时合并（源引用软删除），否则改挂，返回 `moved` / `merged` 计数；迁移按 500 行一批 UPDATE，不做 ORM 同步。
 - **可用性**：停用/迁移在取 `FOR UPDATE` 前设置 `SET LOCAL lock_timeout='3000ms'`（仅 PostgreSQL）；PG `55P03` 或 `lock timeout` / `canceling statement` 文本统一转 **503 `tag_locked`**，带 `retry_after_ms=1000`；父行锁对并发插入的阻塞最长 3s，不会无限挂住。其他 `OperationalError` 仍 500。
+- **写接口租户签名**：默认关闭；生产可设置 `GATEWAY_HMAC_SECRET` 强制校验，签名串为 `org:actor:ts`，时间窗 300 秒。读接口保持轻量，不要求签名。
 
 ## 环境要求
 
@@ -62,6 +65,7 @@ Windows PowerShell 对照（另开一行执行）：`py -3 -m venv .venv; .\.ven
 | `PGDATABASE` | 库名 | 必填 |
 | `DATABASE_URL` | 完整连接串，设置后覆盖上面五项 | 空 |
 | `TAXONOMY_SCHEMA` | schema | `taxonomy_3253` |
+| `GATEWAY_HMAC_SECRET` | 写接口网关联署密钥；为空则关闭校验 | 空 |
 
 `PG16_HOST` / `PG16_PORT` / `PG16_USER` / `PG16_PASSWORD` / `PG16_DB` / `PG16_SCHEMA` 仅作**向后兼容别名**：标准 libpq 变量优先，别名在对应标准变量缺失时才会被读取。
 
@@ -84,7 +88,7 @@ export PGHOST=<db-host> PGPORT=5432 PGUSER=postgres PGDATABASE=taxonomy_demo
 export PGPASSWORD='***'          # 运行时注入，勿提交；TAXONOMY_SCHEMA 默认 taxonomy_3253
 
 # A. 零数据库路径（SQLite in-memory，可在任何机器上先跑）
-python -m pytest -q -m offline        # 16 passed：AC1/AC2/AC3 接口行为 + 默认/关闭迁移 + 合并/唯一性/回滚 + org 头校验 + 锁超时 503
+python -m pytest -q -m offline        # 21 passed：AC1/AC2/AC3 接口行为 + 默认/关闭迁移 + 合并/唯一性/回滚 + org 头校验 + 锁超时 503 + 网关联署
 python scripts/selfcheck_offline.py   # 不连库：SELFCHECK 16/16 PASS，DDL 4/4 PASS
 
 # B. 真实 PostgreSQL 16 路径（覆盖事务、行锁、真实部分唯一索引）
@@ -92,7 +96,7 @@ python scripts/db_version.py          # 库/schema/服务端版本/表清单
 python scripts/reset_test_schema.py   # 仅首次或确需清库：TAXONOMY_ALLOW_RESET=1 python scripts/reset_test_schema.py
 python -m alembic upgrade head        # 建表，输出 Running upgrade -> 0001
 python -m pytest -q -m pg             # 38 passed（真实 PG16）
-python -m pytest -q                   # 54 passed（38 PG + 16 offline）
+python -m pytest -q                   # 59 passed（38 PG + 21 offline）
 python -m pytest -q --cov=app --cov-report=term-missing   # TOTAL 94%
 python scripts/ac_report.py           # 7/7 checks passed，写 docs/checks/ac-states.log
 ```
@@ -108,7 +112,7 @@ python -m pytest -q -m pg
 
 CI 见 `.github/workflows/ci.yml`：`offline` job 与带 `postgres:16` service 的 `pg` job 各跑一遍。锁顺序、唯一部分索引作为最终防线、`lock_timeout=3s`/503 与回滚路径见 `docs/CONCURRENCY.md`。
 
-计数口径：`-m offline` 为 16 selected / 38 deselected，`-m pg` 为 38 selected / 16 deselected，全量为 54 passed（16+38）；deselected 是未选中，不是失败。
+计数口径：`-m offline` 为 21 selected / 38 deselected，`-m pg` 为 38 selected / 21 deselected，全量为 59 passed（21+38）；deselected 是未选中，不是失败。
 
 Windows 对照：把 `. .venv/bin/activate` 换成 `.\.venv\Scripts\Activate.ps1`，环境变量换成 `$env:PGHOST='<db-host>'; $env:PGPORT='5432'; $env:PGUSER='postgres'; $env:PGPASSWORD='***'; $env:PGDATABASE='taxonomy_demo'`，其余命令相同。
 
@@ -131,7 +135,7 @@ git grep -n -i -E 'password|PGPASSWORD|postgresql\+psycopg|traceback' -- evidenc
 ```text
 app/                 FastAPI 应用：config / db / models / schemas / context / service / api / main
 alembic/             迁移环境与 0001 版本（三张表 + 约束 + 部分唯一索引）
-tests/               54 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验与租户隔离；test_offline_api.py 为 16 条零数据库用例
+tests/               59 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验、租户隔离与网关联署；test_offline_api.py 为 21 条零数据库用例
 scripts/             版本探针、schema 重建、AC 检查表、证据生成、日志路径归一
 evidence/            真实运行原始输出（命令 + 输出 + EXIT_CODE），绝对路径已归一为 <repo> / <venv>，主机/端口/口令已脱敏；08 为敏感信息自查
 docs/checks/         AC 状态检查表
@@ -149,7 +153,7 @@ docker-compose.yml   postgres:16 + pg_isready healthcheck，一条命令起真�
 | AC3 有未处理子标签返回 409 | `app/service.py: deprecate_tag` | `tests/test_ac3_children_guard.py`（7 条） |
 | 引用一键迁移 | `app/service.py: _move_references / migrate_references` | `tests/test_migration.py`（5 条） |
 
-`evidence/03-pytest.log` 为真实 PG16 的 38 passed 原始输出，`evidence/04-coverage.log` 为全量 54 passed 与覆盖率，`evidence/09-offline-api.log` 为清空全部数据库变量后的 16 passed（零数据库路径），`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 16/16 PASS + DDL 4/4 PASS，`evidence/08-secret-scan.log` 为证据目录敏感信息 grep 的实测输出（无命中，`EXIT_CODE=1`）。
+`evidence/03-pytest.log` 为真实 PG16 的 38 passed 原始输出，`evidence/04-coverage.log` 为全量 59 passed 与覆盖率，`evidence/09-offline-api.log` 为清空全部数据库变量后的 21 passed（零数据库路径），`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 16/16 PASS + DDL 4/4 PASS，`evidence/08-secret-scan.log` 为证据目录敏感信息 grep 的实测输出（无命中，`EXIT_CODE=1`）。
 
 ## 说明
 
