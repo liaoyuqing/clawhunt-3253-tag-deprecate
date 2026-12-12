@@ -1,10 +1,12 @@
-"""AC1：停用后新建对象选用该标签被拒绝。"""
+"""AC1：停用后新建对象或绑定新引用选用该标签被拒绝。"""
 
 from __future__ import annotations
 
+import uuid
+
 from sqlalchemy import text
 
-from tests.support import create_object, create_tag, deprecate, headers, ok
+from tests.support import create_object, create_reference, create_tag, deprecate, headers, ok
 
 
 def test_active_tag_can_be_selected(client):
@@ -72,3 +74,16 @@ def test_deprecated_tag_is_listed_with_flag(client):
     assert listing["items"][0]["deprecated"] is True
     active_listing = ok(client.get("/api/taxonomy/tags?status=active", headers=headers()))
     assert active_listing["count"] == 0
+
+def test_reference_binding_rejects_deprecated_tag(client, db_session):
+    """AC1 主路径（真实 PG16）：标签停用后，引用绑定端点 422 且引用表零新增。"""
+
+    tag = create_tag(client, "停用后不可绑定")
+    ok(deprecate(client, tag["id"]))
+
+    response = create_reference(client, tag["id"], str(uuid.uuid4()))
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "tag_deprecated"
+    assert [item["id"] for item in detail["tags"]] == [tag["id"]]
+    assert db_session.execute(text("SELECT count(*) FROM taxonomy_tag_references")).scalar() == 0

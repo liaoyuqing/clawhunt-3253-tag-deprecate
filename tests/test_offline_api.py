@@ -36,7 +36,17 @@ from sqlalchemy.schema import DefaultClause
 from app.db import get_session
 from app.main import app
 from app.models import Base, Tag, TagReference, TaggedObject
-from tests.support import ACTOR, ORG_A, create_object, create_tag, deprecate, headers, migrate, ok
+from tests.support import (
+    ACTOR,
+    ORG_A,
+    create_object,
+    create_reference,
+    create_tag,
+    deprecate,
+    headers,
+    migrate,
+    ok,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -206,6 +216,106 @@ def test_ac1_new_object_rejects_deprecated_tag(offline_client) -> None:
     assert _rows(sessions, TagReference) == 0
 
 
+def test_reference_binding_rejects_deprecated_tag(offline_client) -> None:
+    """AC1 主路径：本单标签域的引用绑定也拒绝已停用标签，引用表零新增。"""
+
+    client, sessions = offline_client
+    tag = create_tag(client, "停用后不可绑定")
+    object_id = str(uuid.uuid4())
+    assert deprecate(client, tag["id"]).status_code == 200
+
+    response = create_reference(client, tag["id"], object_id)
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "tag_deprecated"
+    assert [item["id"] for item in detail["tags"]] == [tag["id"]]
+    assert _active_refs(sessions, object_id) == 0
+
+
+def test_reference_binding_ok_for_active_tag(offline_client) -> None:
+    """启用标签可以绑定引用，201 返回引用行。"""
+
+    client, sessions = offline_client
+    tag = create_tag(client, "启用标签")
+    object_id = str(uuid.uuid4())
+
+    response = create_reference(
+        client, tag["id"], object_id, object_type="knowledge_article"
+    )
+    assert response.status_code == 201, response.text
+    reference = response.json()["reference"]
+    assert reference["tag_id"] == tag["id"]
+    assert reference["object_type"] == "knowledge_article"
+    assert reference["object_id"] == object_id
+    assert _active_refs(sessions, object_id) == 1
+
+
+def test_reference_binding_duplicate_409(offline_client) -> None:
+    """同一标签重复绑定同一对象 -> 409 reference_exists，active 引用仍为 1。"""
+
+    client, sessions = offline_client
+    tag = create_tag(client, "唯一引用")
+    object_id = str(uuid.uuid4())
+
+    assert create_reference(client, tag["id"], object_id).status_code == 201
+    duplicate = create_reference(client, tag["id"], object_id)
+    assert duplicate.status_code == 409, duplicate.text
+    assert duplicate.json()["detail"]["code"] == "reference_exists"
+    assert _active_refs(sessions, object_id) == 1
+
+
+def test_reference_binding_rejects_unknown_object_type(offline_client) -> None:
+    """object_type 不在枚举内 -> 422 invalid_object_type，不落引用。"""
+
+    client, sessions = offline_client
+    tag = create_tag(client, "类型校验")
+    object_id = str(uuid.uuid4())
+
+    response = create_reference(
+        client, tag["id"], object_id, object_type="unknown_entity"
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "invalid_object_type"
+    assert _active_refs(sessions, object_id) == 0
+
+
+def test_reference_binding_maps_race_integrity_error(monkeypatch) -> None:
+    """并发插入由部分唯一索引兜底：IntegrityError 映射为 409 reference_exists。"""
+
+    from app.schemas import ReferenceCreate
+    from app.service import create_tag_reference
+
+    class FakeResult:
+        def scalar_one_or_none(self):
+            return None
+
+    class FakeSession:
+        def execute(self, statement):
+            return FakeResult()
+
+        def add(self, instance):
+            return None
+
+        def commit(self):
+            raise IntegrityError("duplicate", {}, Exception("duplicate"))
+
+        def rollback(self):
+            return None
+
+    tag_id = uuid.uuid4()
+    monkeypatch.setattr(
+        "app.service.assert_tags_selectable", lambda *args, **kwargs: [SimpleNamespace(id=tag_id)]
+    )
+    ctx = SimpleNamespace(org_id=ORG_A, site_id=None, actor_id=ACTOR)
+    with pytest.raises(HTTPException) as exc_info:
+        create_tag_reference(
+            FakeSession(),
+            ctx,
+            tag_id,
+            ReferenceCreate(object_type="member_company", object_id=uuid.uuid4()),
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "reference_exists"
 def test_deprecate_keeps_references(offline_client) -> None:
     """AC2：停用只改标签行，引用行与 tag_id 零变更；对象详情标 deprecated。"""
 

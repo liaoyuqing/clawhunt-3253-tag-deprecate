@@ -75,6 +75,21 @@ def migrate(client: Client, tag_id: str, replacement_id: str, org: uuid.UUID = O
     )
 
 
+def create_reference(
+    client: Client,
+    tag_id: str,
+    object_id: str,
+    *,
+    object_type: str = "member_company",
+    org: uuid.UUID = ORG_A,
+) -> Response:
+    return client.post(
+        f"/api/taxonomy/tags/{tag_id}/references",
+        json={"object_type": object_type, "object_id": object_id},
+        headers=headers(org),
+    )
+
+
 def ok(response: Response, expected: int = 200) -> dict[str, Any]:
     assert response.status_code == expected, response.text
     return response.json()

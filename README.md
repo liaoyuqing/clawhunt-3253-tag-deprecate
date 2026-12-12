@@ -1,8 +1,8 @@
 # 标签停用与引用检查服务（taxonomy tags deprecation）
 
-FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块：标签停用、停用前引用统计、停用后新对象选用拦截、既有引用保留并标记 deprecated、显式一键迁移引用、子标签冲突保护、写接口网关联署。
+FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块：标签停用、停用前引用统计、引用绑定、停用后新引用/新对象选用拦截、既有引用保留并标记 deprecated、显式一键迁移引用、子标签冲突保护、写接口网关联署。
 
-> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：`main` 包含建表迁移、领域服务、HTTP 路由、70 条测试（38 条真实 PG16 + 32 条离线）与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
+> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：`main` 包含建表迁移、领域服务、HTTP 路由、76 条测试（39 条真实 PG16 + 37 条离线）与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
 
 ## 接口
 
@@ -12,6 +12,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 | GET | `/api/taxonomy/tags` | 列表，支持 `status` / `parent_id` 过滤 |
 | GET | `/api/taxonomy/tags/{id}` | 详情，含 `deprecated` 标记与 `replacement_id` |
 | GET | `/api/taxonomy/tags/{id}/references` | **停用前引用统计**：`total`、`by_object_type`、`items`（`?limit=1..100`，默认 20；`truncated` 标记截断）、子标签、阻断项、`can_deprecate` |
+| POST | `/api/taxonomy/tags/{id}/references` | 在本单标签域绑定对象引用：`{object_type, object_id}`，成功 201。`object_type` 仅 `member_company` / `knowledge_article`；已停用标签 422 `tag_deprecated`，重复 active 引用 409 `reference_exists`，非法类型 422 `invalid_object_type` |
 | POST | `/api/taxonomy/tags/{id}/deprecate` | 停用：`{reason, replacement_id?}`。只改标签行，引用行零变更；返回 `references_retained`、`replacement_id`、`children` 与 `migration.endpoint`。有未停用子标签返回 409；锁等待超 3s 返回 503 `tag_locked`（`retry_after_ms=1000`） |
 | POST | `/api/taxonomy/tags/{id}/migrate-references` | **显式**一键迁移：`{replacement_id}`；标签必须已停用且无 active 子标签；缺替代标签 400，非停用 409 |
 | POST | `/api/taxonomy/objects` | 新建对象并选用标签；选用已停用标签返回 422 `tag_deprecated` |
@@ -24,7 +25,7 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 
 ## 关键语义
 
-- **停用后拒绝新选用**：`POST /api/taxonomy/objects` 会先锁定本次选用的标签集合，任一标签 `status=deprecated` 时整单 422，错误体 `detail.code=tag_deprecated` 并列出违规标签 id；事务回滚，不产生半成品对象。
+- **停用后拒绝新选用**：本单标签域的主路径是 `POST /api/taxonomy/tags/{id}/references`：`assert_tags_selectable` 先对标签行取 `FOR UPDATE`，任一标签 `status=deprecated` 时 422 `tag_deprecated` 并列出违规标签，引用表零新增。`POST /api/taxonomy/objects` 复用同一护栏（集成示例），同样整单拒绝，不产生半成品对象。
 - **既有引用保留**：`deprecate` 只写标签行（`status/deprecated_at/deprecated_by/deprecation_reason/replacement_id`），**不 UPDATE、不软删、不合并任何 `taxonomy_tag_references` 行**；对象的 `tag_id` 与引用统计保持原样，对象详情与引用统计返回 `deprecated: true`。
 - **子标签先处理**：存在 `status=active` 且未软删除的子标签时，停用返回 409 `has_active_children`，响应带子标签列表；父标签状态保持 `active`。已 deprecated 的子标签视为已处理，不阻断；软删子标签不在 active 集合。停用响应始终带 `children:[{id,name,status}]`，调用方不靠错误码猜判据。
 - **迁移必须显式调用**：只有 `POST /tags/{id}/migrate-references {replacement_id}` 才移动引用；缺替代标签返回 **400 `replacement_required`**，标签未停用返回 **409 `tag_not_deprecated`**，仍有 active 子标签返回 **409 `has_active_children`**，替代标签非 active 返回 **422 `replacement_not_active`**。目标标签已引用同一自然键 `(object_type, object_id)` 时合并（源引用软删除，`merged`），否则改挂（`moved`）；按 500 行一批 UPDATE，所有批次与标签 `replacement_id` 更新在同一事务提交。
@@ -85,7 +86,7 @@ export PGHOST=db.example.internal PGPORT=5432 PGUSER=postgres \
 bash scripts/verify.sh
 ```
 
-四步输出依次为 `[1/4] offline tests` → `[2/4] docker compose up` → `[3/4] alembic upgrade head` → `[4/4] PostgreSQL tests + coverage`，末尾 `VERIFY_ALL_OK`。脚本用 `docker compose` 起真实 `postgres:16`，退出时 `down -v` 清库；离线 32 条不需要数据库，70 条与 94% 由后两步产出。
+四步输出依次为 `[1/4] offline tests` → `[2/4] docker compose up` → `[3/4] alembic upgrade head` → `[4/4] PostgreSQL tests + coverage`，末尾 `VERIFY_ALL_OK`。脚本用 `docker compose` 起真实 `postgres:16`，退出时 `down -v` 清库；离线 37 条不需要数据库，76 条与 94% 由后两步产出。
 
 ### 离线确定性演示
 
@@ -107,7 +108,7 @@ export PGHOST=<db-host> PGPORT=5432 PGUSER=postgres PGDATABASE=taxonomy_demo
 export PGPASSWORD='***'          # 运行时注入，勿提交；TAXONOMY_SCHEMA 默认 taxonomy_3253
 
 # A. 零数据库路径（SQLite in-memory，可在任何机器上先跑）
-python -m pytest -q -m offline        # 32 passed：AC1/AC2/AC3 接口行为 + 引用保留 + 显式迁移 + 合并/唯一性/回滚 + org 头校验 + 锁超时 503 + 网关 fail-closed/签名
+python -m pytest -q -m offline        # 37 passed：AC1/AC2/AC3 接口行为 + 引用绑定 + 引用保留 + 显式迁移 + 合并/唯一性/回滚 + org 头校验 + 锁超时 503 + 网关 fail-closed/签名
 python scripts/selfcheck_offline.py   # 不连库：SELFCHECK 16/16 PASS，DDL 4/4 PASS
 python scripts/demo_offline.py        # 8 步固定演示，输出 DEMO_ALL_OK（不连库）
 
@@ -115,8 +116,8 @@ python scripts/demo_offline.py        # 8 步固定演示，输出 DEMO_ALL_OK�
 python scripts/db_version.py          # 库/schema/服务端版本/表清单
 python scripts/reset_test_schema.py   # 仅首次或确需清库：TAXONOMY_ALLOW_RESET=1 python scripts/reset_test_schema.py
 python -m alembic upgrade head        # 建表，输出 Running upgrade -> 0001
-python -m pytest -q -m pg             # 38 passed（真实 PG16）
-python -m pytest -q                   # 70 passed（38 PG + 32 offline）
+python -m pytest -q -m pg             # 39 passed（真实 PG16）
+python -m pytest -q                   # 76 passed（39 PG + 37 offline）
 python -m pytest -q --cov=app --cov-report=term-missing   # TOTAL 94%
 python scripts/ac_report.py           # 7/7 checks passed，写 docs/checks/ac-states.log
 ```
@@ -132,7 +133,7 @@ python -m pytest -q -m pg
 
 CI 见 `.github/workflows/ci.yml`：`offline` job 与带 `postgres:16` service 的 `pg` job 各跑一遍。锁顺序、唯一部分索引作为最终防线、`lock_timeout=3s`/503 与回滚路径见 `docs/CONCURRENCY.md`。
 
-计数口径：`-m offline` 为 32 selected / 38 deselected，`-m pg` 为 38 selected / 32 deselected，全量为 70 passed（32+38）；deselected 是未选中，不是失败。
+计数口径：`-m offline` 为 37 selected / 39 deselected，`-m pg` 为 39 selected / 37 deselected，全量为 76 passed（37+39）；deselected 是未选中，不是失败。
 
 Windows 对照：把 `. .venv/bin/activate` 换成 `.\.venv\Scripts\Activate.ps1`，环境变量换成 `$env:PGHOST='<db-host>'; $env:PGPORT='5432'; $env:PGUSER='postgres'; $env:PGPASSWORD='***'; $env:PGDATABASE='taxonomy_demo'`，其余命令相同。
 
@@ -155,7 +156,7 @@ git grep -n -i -E 'password|PGPASSWORD|postgresql\+psycopg|traceback' -- evidenc
 ```text
 app/                 FastAPI 应用：config / db / models / schemas / context / service / api / main
 alembic/             迁移环境与 0001 版本（三张表 + 约束 + 部分唯一索引）
-tests/               70 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、显式迁移、校验、租户隔离、网关 fail-closed 与签名；test_offline_api.py + test_offline_migrate.py 为 32 条零数据库用例
+tests/               76 条测试：AC1 引用绑定/对象选用拦截、AC2 引用保留、AC3 子标签 409、显式迁移、校验、租户隔离、网关 fail-closed 与签名；test_offline_api.py + test_offline_migrate.py 为 37 条零数据库用例
 scripts/             版本探针、schema 重建、AC 检查表、证据生成、日志路径归一、demo_offline.py、verify.sh
 evidence/            真实运行原始输出（命令 + 输出 + EXIT_CODE），绝对路径已归一为 <repo> / <venv>，主机/端口/口令已脱敏；08 为敏感信息自查，10 为离线 8 步演示
 docs/checks/         AC 状态检查表
@@ -173,7 +174,7 @@ docker-compose.yml   postgres:16 + pg_isready healthcheck，一条命令起真�
 | AC3 有未处理子标签返回 409 | `app/service.py: deprecate_tag` | `tests/test_ac3_children_guard.py`（7 条） |
 | 引用一键迁移 | `app/service.py: _move_references / migrate_references` | `tests/test_migration.py`（5 条）+ `tests/test_offline_migrate.py`（6 条离线） |
 
-`evidence/03-pytest.log` 为真实 PG16 的 38 passed 原始输出，`evidence/04-coverage.log` 为全量 70 passed 与覆盖率，`evidence/09-offline-api.log` 为清空全部数据库变量后的 32 passed（零数据库路径），`evidence/10-demo-offline.log` 为确定性 8 步演示（`DEMO_ALL_OK`），`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 16/16 PASS + DDL 4/4 PASS，`evidence/08-secret-scan.log` 为证据目录敏感信息 grep 的实测输出（无命中，`EXIT_CODE=1`）。
+`evidence/03-pytest.log` 为真实 PG16 的 39 passed 原始输出，`evidence/04-coverage.log` 为全量 76 passed 与覆盖率，`evidence/09-offline-api.log` 为清空全部数据库变量后的 37 passed（零数据库路径），`evidence/10-demo-offline.log` 为确定性 8 步演示（`DEMO_ALL_OK`），`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 16/16 PASS + DDL 4/4 PASS，`evidence/08-secret-scan.log` 为证据目录敏感信息 grep 的实测输出（无命中，`EXIT_CODE=1`）。
 
 ## 说明
 

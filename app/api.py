@@ -10,7 +10,13 @@ from sqlalchemy.orm import Session
 from app import service
 from app.context import RequestContext, request_context, write_context
 from app.db import get_session
-from app.schemas import DeprecateRequest, MigrateReferencesRequest, ObjectCreate, TagCreate
+from app.schemas import (
+    DeprecateRequest,
+    MigrateReferencesRequest,
+    ObjectCreate,
+    ReferenceCreate,
+    TagCreate,
+)
 
 router = APIRouter(prefix="/api/taxonomy", tags=["taxonomy"])
 
@@ -60,6 +66,18 @@ def get_tag_references(
     """停用前引用统计：总数、分组、样例行（可用 limit 截断）与阻断项。"""
 
     return service.reference_stats(session, ctx.org_id, tag_id, limit=limit)
+
+
+@router.post("/tags/{tag_id}/references", status_code=201)
+def create_tag_reference(
+    tag_id: uuid.UUID,
+    payload: ReferenceCreate,
+    ctx: RequestContext = Depends(write_context),
+    session: Session = Depends(get_session),
+) -> dict:
+    """给标签绑定对象引用；已停用标签返回 422 tag_deprecated。"""
+
+    return {"reference": service.create_tag_reference(session, ctx, tag_id, payload)}
 
 
 @router.post("/tags/{tag_id}/deprecate")

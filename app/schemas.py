@@ -48,6 +48,21 @@ class MigrateReferencesRequest(BaseModel):
     )
 
 
+class ReferenceCreate(BaseModel):
+    """在本单范围内给标签绑定一条对象引用。"""
+
+    object_type: str = Field(min_length=1, max_length=64)
+    object_id: uuid.UUID
+
+    @field_validator("object_type")
+    @classmethod
+    def _clean_object_type(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("object_type 不能为空")
+        return cleaned
+
+
 class ObjectCreate(BaseModel):
     """新建对象并选用标签；标签必须全部是启用状态。"""
 

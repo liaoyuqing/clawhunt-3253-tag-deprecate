@@ -168,6 +168,8 @@ def error_mapping() -> None:
         "tag_already_deprecated": 409,
         "has_active_children": 409,
         "tag_deprecated": 422,
+        "reference_exists": 409,
+        "invalid_object_type": 422,
         "replacement_is_self": 422,
         "replacement_not_active": 422,
         "replacement_required": 400,

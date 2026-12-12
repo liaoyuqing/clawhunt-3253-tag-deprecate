@@ -15,11 +15,13 @@ from sqlalchemy.orm import Session
 
 from app.context import RequestContext
 from app.models import Tag, TaggedObject, TagReference
-from app.schemas import DeprecateRequest, ObjectCreate, TagCreate
+from app.schemas import DeprecateRequest, ObjectCreate, ReferenceCreate, TagCreate
 
 MAX_REFERENCES_IN_STATS = 20
 # 引用行迁移按批 UPDATE，避免单条 SQL 的 IN 参数过多。
 BATCH_SIZE = 500
+# 引用绑定的对象类型必须是本标签中心认识的枚举；未知类型返回 422 invalid_object_type。
+ALLOWED_OBJECT_TYPES = frozenset({"member_company", "knowledge_article"})
 
 # 错误码 -> HTTP 状态：路由与纯逻辑共用，离线自检直接断言这张表。
 ERROR_STATUS: dict[str, int] = {
@@ -36,6 +38,8 @@ ERROR_STATUS: dict[str, int] = {
     "duplicate_tag_name": 409,
     "tag_deprecated": 422,
     "unknown_tag": 422,
+    "reference_exists": 409,
+    "invalid_object_type": 422,
     "replacement_is_self": 422,
     "replacement_not_active": 422,
     "replacement_required": 400,
@@ -48,6 +52,8 @@ MESSAGES: dict[str, str] = {
     "replacement_is_self": "替代标签不能是标签自身",
     "replacement_not_active": "替代标签必须处于启用状态",
     "replacement_required": "迁移引用时必须提供替代标签",
+    "reference_exists": "该标签已引用此对象",
+    "invalid_object_type": "object_type 不在允许的枚举内",
     "tag_locked": "标签正被其他操作占用，请稍后重试",
 }
 
@@ -152,6 +158,19 @@ def tag_view(tag: Tag) -> dict[str, Any]:
         "replacement_id": str(tag.replacement_id) if tag.replacement_id else None,
         "created_at": _iso(tag.created_at),
         "updated_at": _iso(tag.updated_at),
+    }
+
+
+def reference_view(reference: TagReference) -> dict[str, Any]:
+    """引用行的对外表示；绑定成功的行必然是当前 org 下的 active 标签引用。"""
+
+    return {
+        "id": str(reference.id),
+        "org_id": str(reference.org_id),
+        "tag_id": str(reference.tag_id),
+        "object_type": reference.object_type,
+        "object_id": str(reference.object_id),
+        "created_at": _iso(reference.created_at),
     }
 
 
@@ -569,6 +588,100 @@ def object_view(session: Session, obj: TaggedObject) -> dict[str, Any]:
     }
 
 
+def assert_tags_selectable(
+    session: Session,
+    ctx: RequestContext,
+    tag_ids: list[uuid.UUID],
+) -> list[Tag]:
+    """AC1 共用护栏：锁定并校验标签全部存在且处于 active；否则 422。"""
+
+    unique_ids = list(dict.fromkeys(tag_ids))
+    if not unique_ids:
+        return []
+    tags = list(
+        session.execute(
+            select(Tag)
+            .where(
+                Tag.id.in_(unique_ids),
+                Tag.org_id == ctx.org_id,
+                Tag.deleted_at.is_(None),
+            )
+            .order_by(Tag.id)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    found = {tag.id for tag in tags}
+    missing = [str(tag_id) for tag_id in unique_ids if tag_id not in found]
+    if missing:
+        raise _fail(422, "unknown_tag", "标签不存在或不属于当前组织", tag_ids=missing)
+    deprecated = [tag for tag in tags if tag.status != "active"]
+    if deprecated:
+        raise _fail(
+            422,
+            "tag_deprecated",
+            "已停用标签不能被选用",
+            tags=[tag_view(tag) for tag in deprecated],
+        )
+    return tags
+
+
+def create_tag_reference(
+    session: Session,
+    ctx: RequestContext,
+    tag_id: uuid.UUID,
+    payload: ReferenceCreate,
+) -> dict[str, Any]:
+    """给标签绑定对象引用；这是 AC1 在本单标签域的主路径证据。"""
+
+    if payload.object_type not in ALLOWED_OBJECT_TYPES:
+        raise _fail(
+            ERROR_STATUS["invalid_object_type"],
+            "invalid_object_type",
+            MESSAGES["invalid_object_type"],
+            object_type=payload.object_type,
+            allowed=sorted(ALLOWED_OBJECT_TYPES),
+        )
+    tag = assert_tags_selectable(session, ctx, [tag_id])[0]
+    existing = session.execute(
+        select(TagReference.id)
+        .where(
+            TagReference.org_id == ctx.org_id,
+            TagReference.tag_id == tag.id,
+            TagReference.object_type == payload.object_type,
+            TagReference.object_id == payload.object_id,
+            TagReference.deleted_at.is_(None),
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise _fail(
+            ERROR_STATUS["reference_exists"], "reference_exists", MESSAGES["reference_exists"]
+        )
+    reference = TagReference(
+        id=uuid.uuid4(),
+        org_id=ctx.org_id,
+        site_id=ctx.site_id,
+        tag_id=tag.id,
+        object_type=payload.object_type,
+        object_id=payload.object_id,
+        created_by=ctx.actor_id,
+    )
+    session.add(reference)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise _fail(
+            ERROR_STATUS["reference_exists"],
+            "reference_exists",
+            MESSAGES["reference_exists"],
+        ) from None
+    session.refresh(reference)
+    return reference_view(reference)
+
+
 def create_tagged_object(
     session: Session,
     ctx: RequestContext,
@@ -576,35 +689,7 @@ def create_tagged_object(
 ) -> dict[str, Any]:
     """新建对象并绑定标签；任一标签已停用则整体拒绝。"""
 
-    tag_ids = list(dict.fromkeys(payload.tag_ids))
-    tags: list[Tag] = []
-    if tag_ids:
-        tags = list(
-            session.execute(
-                select(Tag)
-                .where(
-                    Tag.id.in_(tag_ids),
-                    Tag.org_id == ctx.org_id,
-                    Tag.deleted_at.is_(None),
-                )
-                .order_by(Tag.id)
-                .with_for_update()
-            )
-            .scalars()
-            .all()
-        )
-        found = {tag.id for tag in tags}
-        missing = [str(tag_id) for tag_id in tag_ids if tag_id not in found]
-        if missing:
-            raise _fail(422, "unknown_tag", "标签不存在或不属于当前组织", tag_ids=missing)
-        deprecated = [tag for tag in tags if tag.status != "active"]
-        if deprecated:
-            raise _fail(
-                422,
-                "tag_deprecated",
-                "已停用标签不能被新对象选用",
-                tags=[tag_view(tag) for tag in deprecated],
-            )
+    tags = assert_tags_selectable(session, ctx, payload.tag_ids)
     obj = TaggedObject(
         id=uuid.uuid4(),
         org_id=ctx.org_id,

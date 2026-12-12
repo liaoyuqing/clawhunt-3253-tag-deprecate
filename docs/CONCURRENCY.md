@@ -5,7 +5,7 @@
 - `deprecate_tag`：先对父标签行 `SELECT ... FOR UPDATE`，再对直接子标签行 `FOR UPDATE`；两者都在同一事务内。
 - 子标签查询按 `ORDER BY sort_order, name` 固定顺序（`app/service.py` 的 `_children`）。不是按 id，但同一父标签的所有停用请求都先争同一父行，因此子行拿到锁的顺序不会造成交叉等待。
 - `migrate_references`：先锁源标签行，再读替代标签；同一标签的停用/迁移入口都走 `_lock_timeout_guard`。
-- 新建对象选标签时，`tag_ids` 按 `id` 排序后一次性 `FOR UPDATE`（`app/service.py` 的 `create_tagged_object`），与停用路径的父行锁不构成反向顺序。
+- 新建对象选标签（`create_tagged_object`）与引用绑定（`create_tag_reference`）都走 `assert_tags_selectable`：`tag_ids` 按 `id` 排序后一次性 `FOR UPDATE`，与停用路径的父行锁不构成反向顺序。
 
 ## 唯一部分索引：最终防线
 
