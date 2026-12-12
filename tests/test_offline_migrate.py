@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from app.models import TagReference
 from tests.offline_support import (
@@ -47,8 +47,8 @@ def test_migrate_moves_references(offline_client) -> None:
     }
 
 
-def test_migrate_merges_duplicate_reference(offline_client) -> None:
-    """merged：目标已有同一自然键对象时，源行软删而不重复改挂。"""
+def test_migrate_merge_keeps_source_row(offline_client) -> None:
+    """merged：目标已有同一对象时保留源行，写 merged_into_id，不软删、不重复改挂。"""
 
     client, session_factory = offline_client
     source = create_tag(client, "源标签")
@@ -62,17 +62,54 @@ def test_migrate_merges_duplicate_reference(offline_client) -> None:
     assert active_ref_count(session_factory, tag_id=source["id"]) == 0
     assert active_ref_count(session_factory, tag_id=target["id"]) == 1
     assert active_refs(session_factory, tag_id=target["id"])[0].object_id == uuid.UUID(shared["id"])
-    # 条件 UPDATE 的 rowcount 证明源标签已无 active 行：同一自然键不会再被迁移一次。
+    object_id = uuid.UUID(shared["id"])
     with session_factory() as session:
-        result = session.execute(
-            update(TagReference)
-            .where(
+        source_row = session.scalars(
+            select(TagReference).where(
                 TagReference.tag_id == uuid.UUID(source["id"]),
-                TagReference.deleted_at.is_(None),
+                TagReference.object_id == object_id,
             )
-            .values(deleted_at=datetime.now(timezone.utc))
-        )
-        assert result.rowcount == 0
+        ).one()
+        target_row = session.scalars(
+            select(TagReference).where(
+                TagReference.tag_id == uuid.UUID(target["id"]),
+                TagReference.object_id == object_id,
+            )
+        ).one()
+    assert source_row.deleted_at is None, "合并不得软删源行"
+    assert source_row.merged_into_id == target_row.id
+    assert target_row.deleted_at is None
+    assert target_row.merged_into_id is None
+    source_stats = client.get(
+        f"/api/taxonomy/tags/{source['id']}/references", headers=headers()
+    ).json()
+    assert source_stats["total"] == 0, "已并入的源行不再算作源标签 active 引用"
+
+
+def test_merge_conflict_not_unique_violation(offline_client) -> None:
+    """合并路径不抛 IntegrityError：源行保留为已并入，目标 active 行各只一条。"""
+
+    client, session_factory = offline_client
+    source = create_tag(client, "冲突源标签")
+    target = create_tag(client, "冲突目标标签")
+    first = ok(create_object(client, "冲突对象甲", [source["id"], target["id"]]), 201)
+    second = ok(create_object(client, "冲突对象乙", [source["id"], target["id"]]), 201)
+
+    assert deprecate(client, source["id"]).status_code == 200
+    body = ok(migrate(client, source["id"], target["id"]))
+    assert body["migration"]["moved"] == 0
+    assert body["migration"]["merged"] == 2
+    assert active_ref_count(session_factory, tag_id=source["id"]) == 0
+    assert active_ref_count(session_factory, tag_id=target["id"]) == 2
+    with session_factory() as session:
+        rows = list(session.scalars(select(TagReference)).all())
+    assert len(rows) == 4
+    assert len([row for row in rows if row.merged_into_id is not None]) == 2
+    assert len([row for row in rows if row.deleted_at is not None]) == 0
+    assert {row.object_id for row in rows if row.tag_id == uuid.UUID(target["id"])} == {
+        uuid.UUID(first["id"]),
+        uuid.UUID(second["id"]),
+    }
 
 
 def test_migrate_requires_deprecated_tag(offline_client) -> None:

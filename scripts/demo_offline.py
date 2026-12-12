@@ -18,6 +18,8 @@ sys.path.insert(0, str(ROOT))
 # TestClient 的 httpx 迁移提示会打印 site-packages 绝对路径，证据里不需要。
 warnings.simplefilter("ignore")
 
+from sqlalchemy import select  # noqa: E402
+
 from app.models import TagReference  # noqa: E402
 from tests.offline_support import (  # noqa: E402
     active_ref_count,
@@ -103,7 +105,19 @@ def main() -> int:
         assert active_ref_count(session_factory, tag_id=child["id"]) == 0
         assert active_ref_count(session_factory, tag_id=target["id"]) == 2
         assert len(active_refs(session_factory, tag_id=target["id"])) == 2
-        _step(8, "merged=1 references_on_target=2")
+        with session_factory() as session:
+            source_row = session.scalars(
+                select(TagReference).where(TagReference.tag_id == uuid.UUID(child["id"]))
+            ).one()
+            target_row = session.scalars(
+                select(TagReference).where(
+                    TagReference.tag_id == uuid.UUID(target["id"]),
+                    TagReference.object_id == uuid.UUID(first["id"]),
+                )
+            ).one()
+        assert source_row.deleted_at is None
+        assert source_row.merged_into_id == target_row.id
+        _step(8, "merged=1 source_kept=1 references_on_target=2")
 
     print("DEMO_ALL_OK", flush=True)
     return 0

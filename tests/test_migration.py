@@ -24,7 +24,7 @@ def test_migrate_references_after_deprecation(client, db_session):
     detail = ok(client.get(f"/api/taxonomy/objects/{objects[0]['id']}", headers=headers()))
     assert [item["id"] for item in detail["tags"]] == [new["id"]]
     moved_rows = db_session.execute(
-        text("SELECT count(*) FROM taxonomy_tag_references WHERE tag_id = :tag_id AND deleted_at IS NULL"),
+        text("SELECT count(*) FROM taxonomy_tag_references WHERE tag_id = :tag_id AND deleted_at IS NULL AND merged_into_id IS NULL"),
         {"tag_id": new["id"]},
     ).scalar()
     assert moved_rows == 3
@@ -66,10 +66,27 @@ def test_migration_merges_duplicate_reference(client, db_session):
     assert [item["id"] for item in both_detail["tags"]] == [new["id"]]
     assert [item["id"] for item in only_old_detail["tags"]] == [new["id"]]
     active_new = db_session.execute(
-        text("SELECT count(*) FROM taxonomy_tag_references WHERE tag_id = :tag_id AND deleted_at IS NULL"),
+        text("SELECT count(*) FROM taxonomy_tag_references WHERE tag_id = :tag_id AND deleted_at IS NULL AND merged_into_id IS NULL"),
         {"tag_id": new["id"]},
     ).scalar()
     assert active_new == 2
+    merged_row = db_session.execute(
+        text(
+            "SELECT id, merged_into_id, deleted_at FROM taxonomy_tag_references "
+            "WHERE tag_id = :tag_id AND object_id = :object_id"
+        ),
+        {"tag_id": old["id"], "object_id": both["id"]},
+    ).mappings().one()
+    target_row_id = db_session.execute(
+        text(
+            "SELECT id FROM taxonomy_tag_references "
+            "WHERE tag_id = :tag_id AND object_id = :object_id "
+            "AND deleted_at IS NULL AND merged_into_id IS NULL"
+        ),
+        {"tag_id": new["id"], "object_id": both["id"]},
+    ).scalar_one()
+    assert merged_row["deleted_at"] is None
+    assert merged_row["merged_into_id"] == target_row_id
 
 
 def test_migration_requires_deprecated_tag(client):

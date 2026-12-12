@@ -10,7 +10,7 @@ from tests.support import create_object, create_tag, deprecate, headers, ok
 def reference_total(db_session, tag_id: str) -> int:
     return int(
         db_session.execute(
-            text("SELECT count(*) FROM taxonomy_tag_references WHERE tag_id = :tag_id AND deleted_at IS NULL"),
+            text("SELECT count(*) FROM taxonomy_tag_references WHERE tag_id = :tag_id AND deleted_at IS NULL AND merged_into_id IS NULL"),
             {"tag_id": tag_id},
         ).scalar()
     )

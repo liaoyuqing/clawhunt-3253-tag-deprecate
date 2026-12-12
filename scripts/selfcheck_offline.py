@@ -100,7 +100,7 @@ def check_reference_unique_index() -> None:
     index = _index(TagReference.__table__, "uq_tag_references_active")
     assert index.unique is True
     assert [column.name for column in index.columns] == ["tag_id", "object_type", "object_id"]
-    assert _norm(_index_option(index, "where")) == "deleted_at is null"
+    assert _norm(_index_option(index, "where")) == "deleted_at is null and merged_into_id is null"
 
 
 @check("状态机：已停用 -> 409 tag_already_deprecated")
@@ -196,12 +196,12 @@ def ddl_nulls_not_distinct() -> None:
     assert "NULLS NOT DISTINCT" in ddl, ddl
 
 
-@check("DDL 2/4：两个唯一索引都是部分索引（WHERE deleted_at IS NULL）")
+@check("DDL 2/4：两个唯一索引都是部分索引（引用谓词含 merged_into_id）")
 def ddl_partial_indexes() -> None:
     tag_ddl = _index_ddl(Tag.__table__, "uq_taxonomy_tags_org_parent_name")
     reference_ddl = _index_ddl(TagReference.__table__, "uq_tag_references_active")
     assert "WHERE deleted_at IS NULL" in tag_ddl, tag_ddl
-    assert "WHERE deleted_at IS NULL" in reference_ddl, reference_ddl
+    assert "WHERE deleted_at IS NULL AND merged_into_id IS NULL" in reference_ddl, reference_ddl
 
 
 @check("DDL 3/4：建表语句包含三条 CHECK 约束名")

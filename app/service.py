@@ -170,6 +170,7 @@ def reference_view(reference: TagReference) -> dict[str, Any]:
         "tag_id": str(reference.tag_id),
         "object_type": reference.object_type,
         "object_id": str(reference.object_id),
+        "merged_into_id": str(reference.merged_into_id) if reference.merged_into_id else None,
         "created_at": _iso(reference.created_at),
     }
 
@@ -263,6 +264,7 @@ def reference_summary(session: Session, org_id: uuid.UUID, tag_id: uuid.UUID) ->
         TagReference.org_id == org_id,
         TagReference.tag_id == tag_id,
         TagReference.deleted_at.is_(None),
+        TagReference.merged_into_id.is_(None),
     )
     total = session.scalar(select(func.count()).select_from(TagReference).where(*where)) or 0
     rows = session.execute(
@@ -293,6 +295,7 @@ def reference_stats(
         TagReference.org_id == org_id,
         TagReference.tag_id == tag_id,
         TagReference.deleted_at.is_(None),
+        TagReference.merged_into_id.is_(None),
     )
     sample = session.execute(
         select(TagReference, TaggedObject.title)
@@ -312,6 +315,7 @@ def reference_stats(
             "object_type": reference.object_type,
             "object_id": str(reference.object_id),
             "object_title": title,
+            "merged_into_id": str(reference.merged_into_id) if reference.merged_into_id else None,
             "deprecated": deprecated,
             "tag_status": tag.status,
             "created_at": _iso(reference.created_at),
@@ -359,11 +363,12 @@ def _move_references(
     source_tag_id: uuid.UUID,
     replacement_tag_id: uuid.UUID,
 ) -> dict[str, int]:
-    """把源标签的未删除引用迁到替代标签，重复自然键则软删源行。
+    """把源标签的 active 引用迁到替代标签；重复自然键保留源行并写合并指针。
 
-    判重只按自然键 ``(object_type, object_id)``：merge 表示替代标签已经引用同一
-    对象，源行软删除；move 表示替代标签没有该对象，源行改挂 ``tag_id``。批量
-    UPDATE 不触发 ORM 同步，函数结束后由调用方 commit 并 refresh 标签。
+    判重只按自然键 ``(object_type, object_id)``：merge 表示替代标签已有同一对象，
+    源行保留（``deleted_at`` 仍为 NULL）并写 ``merged_into_id = 目标引用 id``；move
+    表示替代标签没有该对象，源行改挂 ``tag_id``。批量 UPDATE 不触发 ORM 同步，
+    函数结束后由调用方 commit 并 refresh 标签。
     """
 
     source_rows = session.execute(
@@ -371,40 +376,42 @@ def _move_references(
             TagReference.org_id == org_id,
             TagReference.tag_id == source_tag_id,
             TagReference.deleted_at.is_(None),
+            TagReference.merged_into_id.is_(None),
         )
     ).all()
     if not source_rows:
         return {"moved": 0, "merged": 0}
-    # 源行含 id，但 id 只用于 UPDATE ... WHERE id IN，不参与判重。
+    # 自然键 -> 目标标签上的 active 引用 id；id 只用于 UPDATE 定位，不参与判重。
     replacement_keys = {
-        (object_type, object_id)
-        for object_type, object_id in session.execute(
-            select(TagReference.object_type, TagReference.object_id).where(
+        (object_type, object_id): reference_id
+        for reference_id, object_type, object_id in session.execute(
+            select(TagReference.id, TagReference.object_type, TagReference.object_id).where(
                 TagReference.org_id == org_id,
                 TagReference.tag_id == replacement_tag_id,
                 TagReference.deleted_at.is_(None),
+                TagReference.merged_into_id.is_(None),
             )
         ).all()
     }
-    # 重复：替代标签已有同一对象，软删源行；唯一：源行改挂 tag_id。
-    merge_ids = [
-        reference_id
-        for reference_id, object_type, object_id in source_rows
-        if (object_type, object_id) in replacement_keys
-    ]
-    move_ids = [
-        reference_id
-        for reference_id, object_type, object_id in source_rows
-        if (object_type, object_id) not in replacement_keys
-    ]
+    move_ids: list[uuid.UUID] = []
+    merge_targets: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for reference_id, object_type, object_id in source_rows:
+        target_id = replacement_keys.get((object_type, object_id))
+        if target_id is None:
+            move_ids.append(reference_id)
+        else:
+            merge_targets.setdefault(target_id, []).append(reference_id)
     now = _now()
-    for chunk in _chunks(merge_ids):
-        session.execute(
-            update(TagReference)
-            .where(TagReference.id.in_(chunk))
-            .values(deleted_at=now, updated_at=now)
-            .execution_options(synchronize_session=False)
-        )
+    merged = 0
+    for target_id, merge_ids in merge_targets.items():
+        merged += len(merge_ids)
+        for chunk in _chunks(merge_ids):
+            session.execute(
+                update(TagReference)
+                .where(TagReference.id.in_(chunk))
+                .values(merged_into_id=target_id, updated_at=now)
+                .execution_options(synchronize_session=False)
+            )
     for chunk in _chunks(move_ids):
         session.execute(
             update(TagReference)
@@ -412,7 +419,7 @@ def _move_references(
             .values(tag_id=replacement_tag_id, updated_at=now)
             .execution_options(synchronize_session=False)
         )
-    return {"moved": len(move_ids), "merged": len(merge_ids)}
+    return {"moved": len(move_ids), "merged": merged}
 
 
 @_lock_timeout_guard
@@ -510,8 +517,9 @@ def migrate_references(
     """已停用标签的一键引用迁移；锁等待上限 3s，超时返回 503 ``tag_locked``。
 
     迁移是独立接口：标签必须已停用、没有 active 子标签、替代标签自身处于
-    active。自然键 ``(object_type, object_id)`` 判重后，重复行软删、唯一行改挂；
-    所有 UPDATE 与标签 ``replacement_id`` 更新在同一事务提交。
+    active。自然键 ``(object_type, object_id)`` 判重后，重复行保留并写
+    ``merged_into_id``、唯一行改挂；所有 UPDATE 与标签 ``replacement_id`` 更新
+    在同一事务提交。
     """
 
     tag = get_tag(session, ctx.org_id, tag_id, for_update=True)
@@ -565,6 +573,7 @@ def object_view(session: Session, obj: TaggedObject) -> dict[str, Any]:
             TagReference.object_type == obj.object_type,
             TagReference.object_id == obj.id,
             TagReference.deleted_at.is_(None),
+            TagReference.merged_into_id.is_(None),
         )
         .order_by(Tag.name)
     ).all()
@@ -652,6 +661,7 @@ def create_tag_reference(
             TagReference.object_type == payload.object_type,
             TagReference.object_id == payload.object_id,
             TagReference.deleted_at.is_(None),
+            TagReference.merged_into_id.is_(None),
         )
         .with_for_update()
     ).scalar_one_or_none()

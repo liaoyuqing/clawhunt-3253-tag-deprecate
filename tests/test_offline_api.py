@@ -5,7 +5,8 @@
   事务回滚、org 头校验、FOR UPDATE 编译断言、网关 fail-closed 与签名）；
 - tests/test_ac*.py 在真实 PG16 上覆盖事务、行锁与真实部分唯一索引；
 - `NULLS NOT DISTINCT` 是 PostgreSQL 专有语义，SQLite 不支持：本文件把引用表的唯一索引显式
-  重建为 SQLite 部分唯一索引（`WHERE deleted_at IS NULL`）来验证去重与历史行放行；PG 侧 DDL
+  重建为 SQLite 部分唯一索引（`WHERE deleted_at IS NULL AND merged_into_id IS NULL`）来验证去重、
+  合并保留行与历史行放行；PG 侧 DDL
   语义由 scripts/selfcheck_offline.py 用 PostgreSQL 方言编译断言，并由 tests/test_migration.py
   在真实 PG16 上覆盖。缺口是分层承认的，不是漏测。
 """
@@ -113,7 +114,7 @@ def _sqlite_engine():
             text(
                 "CREATE UNIQUE INDEX uq_tag_references_active "
                 "ON taxonomy_tag_references (tag_id, object_type, object_id) "
-                "WHERE deleted_at IS NULL"
+                "WHERE deleted_at IS NULL AND merged_into_id IS NULL"
             )
         )
     return engine
@@ -155,6 +156,7 @@ def _active_refs(session_factory, object_id: str) -> int:
             .where(
                 TagReference.object_id == uuid.UUID(object_id),
                 TagReference.deleted_at.is_(None),
+                TagReference.merged_into_id.is_(None),
             )
         )
 
@@ -166,7 +168,7 @@ def _merged_rows(session_factory, tag_id: str) -> int:
             .select_from(TagReference)
             .where(
                 TagReference.tag_id == uuid.UUID(tag_id),
-                TagReference.deleted_at.is_not(None),
+                TagReference.merged_into_id.is_not(None),
             )
         )
 
@@ -438,7 +440,7 @@ def test_invalid_org_header_is_rejected_offline(offline_client) -> None:
 
 
 def test_migrate_duplicate_merges(offline_client) -> None:
-    """显式迁移去重：目标已引用同一对象时，源引用软删（merged=1）。"""
+    """显式迁移去重：目标已引用同一对象时保留源行并写入 merged_into_id（merged=1）。"""
 
     client, sessions = offline_client
     keep = create_tag(client, "保留标签")
@@ -457,6 +459,19 @@ def test_migrate_duplicate_merges(offline_client) -> None:
     assert payload["migration"]["migrated_references"] == 1
     assert _active_refs(sessions, object_id) == 1
     assert _merged_rows(sessions, retire["id"]) == 1
+    with sessions() as session:
+        source_row = session.scalars(
+            select(TagReference).where(TagReference.tag_id == uuid.UUID(retire["id"]))
+        ).one()
+        target_row = session.scalars(
+            select(TagReference).where(TagReference.tag_id == uuid.UUID(keep["id"]))
+        ).one()
+    assert source_row.deleted_at is None
+    assert source_row.merged_into_id == target_row.id
+    source_stats = client.get(
+        f"/api/taxonomy/tags/{retire['id']}/references", headers=headers()
+    ).json()
+    assert source_stats["total"] == 0
 
     detail = client.get(f"/api/taxonomy/objects/{object_id}", headers=headers()).json()
     assert detail["tag_count"] == 1
@@ -464,7 +479,7 @@ def test_migrate_duplicate_merges(offline_client) -> None:
 
 
 def test_reference_unique_index_is_partial(offline_client) -> None:
-    """部分唯一索引：同标签同对象的第二条 active 引用被拒，deleted_at 非空的历史行放行。"""
+    """部分唯一索引：第二条 active 引用被拒；deleted 历史行与 merged 行均放行。"""
 
     client, sessions = offline_client
     tag = create_tag(client, "唯一性标签")
@@ -497,8 +512,29 @@ def test_reference_unique_index_is_partial(offline_client) -> None:
         )
         session.commit()
 
+    # merged_into_id 非空的行不再是 active，允许与目标 active 行同标签同对象共存。
+    with sessions() as session:
+        active_row = session.scalars(
+            select(TagReference).where(
+                TagReference.tag_id == tag_id,
+                TagReference.deleted_at.is_(None),
+                TagReference.merged_into_id.is_(None),
+            )
+        ).one()
+        session.add(
+            TagReference(
+                org_id=ORG_A,
+                tag_id=tag_id,
+                object_type="member_company",
+                object_id=object_id,
+                merged_into_id=active_row.id,
+            )
+        )
+        session.commit()
+
     assert _active_refs(sessions, str(object_id)) == 1
-    assert _rows(sessions, TagReference) == 2
+    assert _rows(sessions, TagReference) == 3
+    assert _merged_rows(sessions, str(tag_id)) == 1
 
 
 def test_failed_migration_rolls_back_migration(offline_client, monkeypatch) -> None:
