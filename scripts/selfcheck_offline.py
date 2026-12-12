@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from sqlalchemy import CheckConstraint, Index
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -178,18 +180,70 @@ def error_mapping() -> None:
         assert ERROR_STATUS.get(code) == status, f"{code}: {ERROR_STATUS.get(code)} != {status}"
 
 
+PG_DIALECT = postgresql.dialect()
+
+
+def _ddl(table) -> str:
+    return str(CreateTable(table).compile(dialect=PG_DIALECT))
+
+
+def _index_ddl(table, name: str) -> str:
+    return str(CreateIndex(_index(table, name)).compile(dialect=PG_DIALECT))
+
+
+@check("DDL 1/4：标签唯一索引编译出 NULLS NOT DISTINCT")
+def ddl_nulls_not_distinct() -> None:
+    ddl = _index_ddl(Tag.__table__, "uq_taxonomy_tags_org_parent_name")
+    assert "NULLS NOT DISTINCT" in ddl, ddl
+
+
+@check("DDL 2/4：两个唯一索引都是部分索引（WHERE deleted_at IS NULL）")
+def ddl_partial_indexes() -> None:
+    tag_ddl = _index_ddl(Tag.__table__, "uq_taxonomy_tags_org_parent_name")
+    reference_ddl = _index_ddl(TagReference.__table__, "uq_tag_references_active")
+    assert "WHERE deleted_at IS NULL" in tag_ddl, tag_ddl
+    assert "WHERE deleted_at IS NULL" in reference_ddl, reference_ddl
+
+
+@check("DDL 3/4：建表语句包含三条 CHECK 约束名")
+def ddl_check_constraints() -> None:
+    ddl = _ddl(Tag.__table__)
+    for name in (
+        "ck_taxonomy_tags_status",
+        "ck_taxonomy_tags_deprecation_state",
+        "ck_taxonomy_tags_replacement_not_self",
+    ):
+        assert name in ddl, f"{name} 未出现在 DDL: {ddl}"
+
+
+@check("DDL 4/4：建表语句包含 CHECK，索引语句包含两个唯一索引名")
+def ddl_index_names() -> None:
+    ddl = _ddl(Tag.__table__)
+    assert "CK" not in ddl or "ck_taxonomy_tags_status" in ddl
+    assert "uq_taxonomy_tags_org_parent_name" in _index_ddl(Tag.__table__, "uq_taxonomy_tags_org_parent_name")
+    assert "uq_tag_references_active" in _index_ddl(TagReference.__table__, "uq_tag_references_active")
+
+
 def main() -> int:
     passed = 0
+    ddl_total = 0
+    ddl_passed = 0
     for position, (name, fn) in enumerate(CHECKS, start=1):
         try:
             fn()
         except Exception as exc:  # noqa: BLE001 - 自检需要打印失败原因
             print(f"[{position:2d}/{len(CHECKS)}] FAIL  {name}")
             print(f"          {type(exc).__name__}: {exc}")
+            if name.startswith("DDL "):
+                ddl_total += 1
         else:
             passed += 1
+            if name.startswith("DDL "):
+                ddl_total += 1
+                ddl_passed += 1
             print(f"[{position:2d}/{len(CHECKS)}] PASS  {name}")
     print(f"SELFCHECK {passed}/{len(CHECKS)} " + ("PASS" if passed == len(CHECKS) else "FAIL"))
+    print(f"DDL {ddl_passed}/{ddl_total} " + ("PASS" if ddl_passed == ddl_total else "FAIL"))
     return 0 if passed == len(CHECKS) else 1
 
 

@@ -2,7 +2,7 @@
 
 FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块：标签停用、停用前引用统计、停用后新对象选用拦截、既有引用保留并标记 deprecated、引用一键迁移、子标签冲突保护。
 
-> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：一次提交包含建表迁移、领域服务、HTTP 路由、38 条测试与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
+> **PR 等价形态**：本仓库的上游私有仓库不可用，因此本单的全部变更直接以 `main` 分支内容交付，等同于一个已合并的 PR：一次提交包含建表迁移、领域服务、HTTP 路由、44 条测试（38 条真实 PG16 + 6 条离线）与 evidence 原始输出。评审可按 PR 的方式逐文件 review `git show --stat HEAD`。
 
 ## 接口
 
@@ -30,7 +30,8 @@ FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL 16 实现的标签中心子模块�
 ## 环境要求
 
 - Python 3.11+
-- PostgreSQL **16**（真实实例；测试不使用 sqlite / fakeredis）
+- PostgreSQL **16**（真实实例；AC 验收测试不使用 sqlite / fakeredis）
+- 离线测试路径 `pytest -m offline` 不需要任何数据库（SQLite in-memory，只覆盖接口行为与 DDL 断言）
 - 独立 schema，默认 `taxonomy_3253`；所有对象都建在该 schema 内，不污染 `public`
 - 数据库连接使用标准 libpq 环境变量（`PGHOST` / `PGPORT` / `PGUSER` / `PGPASSWORD` / `PGDATABASE`），或整体覆盖 `DATABASE_URL`
 
@@ -79,13 +80,18 @@ pip install -r requirements.txt
 export PGHOST=<db-host> PGPORT=5432 PGUSER=postgres PGDATABASE=taxonomy_demo
 export PGPASSWORD='***'          # 运行时注入，勿提交；TAXONOMY_SCHEMA 默认 taxonomy_3253
 
+# A. 零数据库路径（SQLite in-memory，可在任何机器上先跑）
+python -m pytest -q -m offline        # 6 passed：AC1/AC2/AC3 接口行为 + 409/422 + org 头校验
+python scripts/selfcheck_offline.py   # 不连库：SELFCHECK 16/16 PASS，DDL 4/4 PASS
+
+# B. 真实 PostgreSQL 16 路径（覆盖事务、行锁、真实部分唯一索引）
 python scripts/db_version.py          # 库/schema/服务端版本/表清单
 python scripts/reset_test_schema.py   # 仅首次或确需清库：TAXONOMY_ALLOW_RESET=1 python scripts/reset_test_schema.py
 python -m alembic upgrade head        # 建表，输出 Running upgrade -> 0001
-python -m pytest -q                   # 38 passed（真实 PG16）
+python -m pytest -q -m pg             # 38 passed（真实 PG16）
+python -m pytest -q                   # 44 passed（38 PG + 6 offline）
 python -m pytest -q --cov=app --cov-report=term-missing   # TOTAL 94%
 python scripts/ac_report.py           # 7/7 checks passed，写 docs/checks/ac-states.log
-python scripts/selfcheck_offline.py   # 不连库：SELFCHECK 12/12 PASS
 ```
 
 Windows 对照：把 `. .venv/bin/activate` 换成 `.\.venv\Scripts\Activate.ps1`，环境变量换成 `$env:PGHOST='<db-host>'; $env:PGPORT='5432'; $env:PGUSER='postgres'; $env:PGPASSWORD='***'; $env:PGDATABASE='taxonomy_demo'`，其余命令相同。
@@ -109,7 +115,7 @@ git grep -n -i -E 'password|PGPASSWORD|postgresql\+psycopg|traceback' -- evidenc
 ```text
 app/                 FastAPI 应用：config / db / models / schemas / context / service / api / main
 alembic/             迁移环境与 0001 版本（三张表 + 约束 + 部分唯一索引）
-tests/               38 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验与租户隔离
+tests/               44 条测试：AC1 选用拦截、AC2 引用保留、AC3 子标签 409、迁移、校验与租户隔离；test_offline_api.py 为 6 条零数据库用例
 scripts/             版本探针、schema 重建、AC 检查表、证据生成、日志路径归一
 evidence/            真实运行原始输出（命令 + 输出 + EXIT_CODE），绝对路径已归一为 <repo> / <venv>，主机/端口/口令已脱敏；08 为敏感信息自查
 docs/checks/         AC 状态检查表
@@ -124,7 +130,7 @@ docs/checks/         AC 状态检查表
 | AC3 有未处理子标签返回 409 | `app/service.py: deprecate_tag` | `tests/test_ac3_children_guard.py`（7 条） |
 | 引用一键迁移 | `app/service.py: _move_references / migrate_references` | `tests/test_migration.py`（5 条） |
 
-`evidence/03-pytest.log` 为 38 passed 的原始输出，`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 12/12 PASS，`evidence/08-secret-scan.log` 为证据目录敏感信息 grep 的实测输出（无命中，`EXIT_CODE=1`）。
+`evidence/03-pytest.log` 为真实 PG16 的 38 passed 原始输出，`evidence/04-coverage.log` 为全量 44 passed 与 94% 覆盖率，`evidence/09-offline-api.log` 为清空全部数据库变量后的 6 passed（零数据库路径），`evidence/05-ac-states.log` 为逐条 AC 的 PASS 表，`evidence/02-alembic-upgrade.log` 为 `Running upgrade -> 0001` 的真实迁移输出，`evidence/07-offline-selfcheck.log` 为离线自检 16/16 PASS + DDL 4/4 PASS，`evidence/08-secret-scan.log` 为证据目录敏感信息 grep 的实测输出（无命中，`EXIT_CODE=1`）。
 
 ## 说明
 

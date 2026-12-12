@@ -25,9 +25,29 @@ function Invoke-Evidence {
 Invoke-Evidence '00-postgres-version' @('scripts/db_version.py')
 Invoke-Evidence '01-reset-schema' @('scripts/reset_test_schema.py')
 Invoke-Evidence '02-alembic-upgrade' @('-m', 'alembic', 'upgrade', 'head')
-Invoke-Evidence '03-pytest' @('-m', 'pytest', '-v')
+Invoke-Evidence '03-pytest' @('-m', 'pytest', '-q', '-m', 'pg')
 Invoke-Evidence '04-coverage' @('-m', 'pytest', '-q', '--cov=app', '--cov-report=term-missing')
 Invoke-Evidence '05-ac-states' @('scripts/ac_report.py')
+
+# 09 runs before sanitizing so its log is included in 06 and 08.
+# It deliberately clears every database variable to prove the offline path needs no PostgreSQL.
+$offlineLog = Join-Path $evidence '09-offline-api.log'
+$dbVars = @('PGHOST','PGPORT','PGUSER','PGPASSWORD','PGDATABASE','DATABASE_URL','TAXONOMY_DATABASE_URL','PG16_HOST','PG16_PORT','PG16_USER','PG16_PASSWORD','PG16_DB')
+$saved = @{}
+foreach ($name in $dbVars) {
+    $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+    Remove-Item -Path ('Env:' + $name) -ErrorAction SilentlyContinue
+}
+$offlineLine = '"' + $python + '" -m pytest -q -m offline > "' + $offlineLog + '" 2>&1'
+cmd /c $offlineLine | Out-Null
+$offlineExit = $LASTEXITCODE
+foreach ($name in $dbVars) {
+    if ($null -ne $saved[$name]) { Set-Item -Path ('Env:' + $name) -Value $saved[$name] }
+}
+Add-Content -Path $offlineLog -Value "EXIT_CODE=$offlineExit" -Encoding utf8
+Write-Host ("09-offline-api: exit {0}" -f $offlineExit)
+if ($offlineExit -ne 0) { exit 9 }
+
 $env:TAXONOMY_DEPS_VENV = if (Test-Path (Join-Path $root '.venv')) { (Get-Item (Join-Path $root '.venv')).Target -join '' } else { '' }
 Invoke-Evidence '06-sanitize-paths' @('scripts/sanitize_evidence.py')
 Invoke-Evidence '07-offline-selfcheck' @('scripts/selfcheck_offline.py')

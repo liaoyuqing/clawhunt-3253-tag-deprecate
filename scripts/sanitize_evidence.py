@@ -12,7 +12,8 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DRIVE_PATH = re.compile(r"[A-Za-z]:[\\/][^\s\"'<>|]*")
+# A Windows drive path such as E:\\repo, but not the "s://" inside https:// URLs.
+DRIVE_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/](?![\\/])[^\s\"'<>|]*")
 # Connection strings, credentials and env dumps from tracebacks are masked.
 SECRET_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"postgres(?:ql)?(?:\+[a-z0-9]+)?://[^\s\"']+"), "<db-url>"),

@@ -1,15 +1,20 @@
-[ 1/12] PASS  三张表：taxonomy_tags / taxonomy_objects / taxonomy_tag_references
-[ 2/12] PASS  CHECK ck_taxonomy_tags_status：status IN (active, deprecated)
-[ 3/12] PASS  CHECK ck_taxonomy_tags_deprecation_state：status 与 deprecated_at 双向一致
-[ 4/12] PASS  CHECK ck_taxonomy_tags_replacement_not_self：replacement_id 不能自指
-[ 5/12] PASS  UNIQUE uq_taxonomy_tags_org_parent_name：NULLS NOT DISTINCT 且仅未软删行
-[ 6/12] PASS  UNIQUE uq_tag_references_active：同一对象不重复打标（部分唯一）
-[ 7/12] PASS  状态机：已停用 -> 409 tag_already_deprecated
-[ 8/12] PASS  状态机：有 active 子标签 -> 409 has_active_children
-[ 9/12] PASS  状态机：替代标签自指 -> 422 replacement_is_self
-[10/12] PASS  状态机：替代标签非 active -> 422 replacement_not_active
-[11/12] PASS  状态机：条件齐备 -> 继续（None）
-[12/12] PASS  错误码映射：校验类 422 与冲突类 409 覆盖全部关键码
-SELFCHECK 12/12 PASS
+[ 1/16] PASS  三张表：taxonomy_tags / taxonomy_objects / taxonomy_tag_references
+[ 2/16] PASS  CHECK ck_taxonomy_tags_status：status IN (active, deprecated)
+[ 3/16] PASS  CHECK ck_taxonomy_tags_deprecation_state：status 与 deprecated_at 双向一致
+[ 4/16] PASS  CHECK ck_taxonomy_tags_replacement_not_self：replacement_id 不能自指
+[ 5/16] PASS  UNIQUE uq_taxonomy_tags_org_parent_name：NULLS NOT DISTINCT 且仅未软删行
+[ 6/16] PASS  UNIQUE uq_tag_references_active：同一对象不重复打标（部分唯一）
+[ 7/16] PASS  状态机：已停用 -> 409 tag_already_deprecated
+[ 8/16] PASS  状态机：有 active 子标签 -> 409 has_active_children
+[ 9/16] PASS  状态机：替代标签自指 -> 422 replacement_is_self
+[10/16] PASS  状态机：替代标签非 active -> 422 replacement_not_active
+[11/16] PASS  状态机：条件齐备 -> 继续（None）
+[12/16] PASS  错误码映射：校验类 422 与冲突类 409 覆盖全部关键码
+[13/16] PASS  DDL 1/4：标签唯一索引编译出 NULLS NOT DISTINCT
+[14/16] PASS  DDL 2/4：两个唯一索引都是部分索引（WHERE deleted_at IS NULL）
+[15/16] PASS  DDL 3/4：建表语句包含三条 CHECK 约束名
+[16/16] PASS  DDL 4/4：建表语句包含 CHECK，索引语句包含两个唯一索引名
+SELFCHECK 16/16 PASS
+DDL 4/4 PASS
     EXIT_CODE=0
 EXIT_CODE=0

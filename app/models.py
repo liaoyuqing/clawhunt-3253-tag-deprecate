@@ -5,8 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, func, text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, Uuid, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -20,7 +19,7 @@ class TimestampMixin:
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
-    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -59,21 +58,21 @@ class Tag(TimestampMixin, Base):
         Index("ix_taxonomy_tags_org_replacement", "org_id", "replacement_id"),
     )
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    site_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    site_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True))
     parent_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("taxonomy_tags.id", ondelete="RESTRICT")
+        Uuid(as_uuid=True), ForeignKey("taxonomy_tags.id", ondelete="RESTRICT")
     )
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     slug: Mapped[str | None] = mapped_column(String(80))
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'active'"))
     deprecated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    deprecated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    deprecated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True))
     deprecation_reason: Mapped[str | None] = mapped_column(Text)
     replacement_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("taxonomy_tags.id", ondelete="SET NULL")
+        Uuid(as_uuid=True), ForeignKey("taxonomy_tags.id", ondelete="SET NULL")
     )
 
 
@@ -82,9 +81,9 @@ class TaggedObject(TimestampMixin, Base):
 
     __tablename__ = "taxonomy_objects"
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    site_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    site_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True))
     object_type: Mapped[str] = mapped_column(String(64), nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
 
@@ -112,11 +111,11 @@ class TagReference(TimestampMixin, Base):
         ),
     )
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    site_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    site_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True))
     tag_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("taxonomy_tags.id", ondelete="RESTRICT"), nullable=False
+        Uuid(as_uuid=True), ForeignKey("taxonomy_tags.id", ondelete="RESTRICT"), nullable=False
     )
     object_type: Mapped[str] = mapped_column(String(64), nullable=False)
-    object_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    object_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
